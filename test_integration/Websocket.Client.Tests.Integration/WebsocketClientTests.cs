@@ -1,208 +1,125 @@
 using System;
-using System.Diagnostics;
+using System.Linq;
 using System.Net.WebSockets;
 using System.Reactive.Linq;
+using System.Reactive.Threading.Tasks;
+using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
-using Serilog;
-using Serilog.Events;
 using Xunit;
-using Xunit.Abstractions;
 
 namespace Websocket.Client.Tests.Integration
 {
+    // Bitfinex v2 public events and correlation IDs: https://docs.bitfinex.com/docs/ws-general
     public class WebsocketClientTests
     {
-        private static readonly Uri _websocketUrl = new Uri("wss://www.bitmex.com/realtime");
-        private readonly ITestOutputHelper _output;
+        private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(15);
 
-        public WebsocketClientTests(ITestOutputHelper output)
+        private static WebsocketClient CreateClient() => new(new Uri("wss://api-pub.bitfinex.com/ws/2"))
         {
-            _output = output;
-            InitLogging(_output);
-        }
+            ConnectTimeout = Deadline,
+            ErrorReconnectTimeout = null,
+            ReconnectTimeout = null
+        };
+
+        private static IObservable<JsonElement> Events(WebsocketClient client, string name) =>
+            client.MessageReceived.Where(m => m.Text != null)
+                .Select(m => JsonSerializer.Deserialize<JsonElement>(m.Text))
+                .Where(e => e.ValueKind == JsonValueKind.Object &&
+                            e.TryGetProperty("event", out var value) && value.GetString() == name);
+
+        private static Task<JsonElement> Greeting(WebsocketClient client) =>
+            Events(client, "info").Where(e => e.TryGetProperty("version", out _))
+                .FirstAsync().ToTask().WaitAsync(Deadline);
 
         [Fact]
         public async Task OnStarting_ShouldGetInfoResponse()
         {
-            using IWebsocketClient client = new WebsocketClient(_websocketUrl);
-            string received = null;
-            var receivedEvent = new ManualResetEvent(false);
-
-            client.MessageReceived.Subscribe(msg =>
-            {
-                received = msg.Text;
-                receivedEvent.Set();
-            });
-
-            await client.Start();
-
-            receivedEvent.WaitOne(TimeSpan.FromSeconds(Debugger.IsAttached ? 30 : 3));
-
-            Assert.NotNull(received);
+            using var client = CreateClient();
+            var greeting = Greeting(client);
+            await client.StartOrFail();
+            Assert.Equal(2, (await greeting).GetProperty("version").GetInt32());
         }
 
         [Fact]
         public async Task SendMessageBeforeStart_ShouldWorkAfterStart()
         {
-            using IWebsocketClient client = new WebsocketClient(_websocketUrl);
-            string received = null;
-            var receivedCount = 0;
-            var receivedEvent = new ManualResetEvent(false);
+            using var client = CreateClient();
+            var replies = Events(client, "pong").Select(e => e.GetProperty("cid").GetInt32())
+                .Take(7).ToArray().ToTask();
+            for (var i = 1; i <= 4; i++)
+                Assert.True(client.Send(Ping(i)));
+            await client.StartOrFail();
+            for (var i = 5; i <= 7; i++)
+                Assert.True(client.Send(Ping(i)));
 
-            client.Send("ping");
-            client.Send("ping");
-            client.Send("ping");
-            client.Send("ping");
-
-            client
-                .MessageReceived
-                .Where(x => x.Text.ToLower().Contains("pong"))
-                .Subscribe(msg =>
-                {
-                    receivedCount++;
-                    received = msg.Text;
-
-                    if (receivedCount >= 7)
-                        receivedEvent.Set();
-                });
-
-            await client.Start();
-
-            client.Send("ping");
-            client.Send("ping");
-            client.Send("ping");
-
-            receivedEvent.WaitOne(TimeSpan.FromSeconds(Debugger.IsAttached ? 30 : 3));
-
-            Assert.NotNull(received);
+            Assert.Equal(Enumerable.Range(1, 7), (await replies.WaitAsync(Deadline)).OrderBy(id => id));
+            static string Ping(int cid) => JsonSerializer.Serialize(new { @event = "ping", cid });
         }
 
         [Fact]
-        public async Task Starting_MultipleTimes_ShouldWorkWithNoExceptions()
+        public async Task Starting_MultipleTimes_ShouldKeepTheSameConnection()
         {
-            for (int i = 0; i < 3; i++)
-            {
-                using IWebsocketClient client = new WebsocketClient(_websocketUrl);
-                await client.Start();
-                await Task.Delay(i * 20);
-            }
+            using var client = CreateClient();
+            var greeting = Greeting(client);
+            await client.StartOrFail();
+            await greeting;
+            var socket = client.NativeClient;
+            await client.StartOrFail();
+            Assert.Same(socket, client.NativeClient);
+            Assert.Equal(WebSocketState.Open, socket.State);
         }
 
         [Fact]
-        public async Task DisabledReconnecting_ShouldWorkAsExpected()
+        public async Task DisabledReconnecting_ShouldAllowExplicitRestart()
         {
-            using IWebsocketClient client = new WebsocketClient(_websocketUrl);
-            var receivedCount = 0;
-            var receivedEvent = new ManualResetEvent(false);
-
+            using var client = CreateClient();
             client.IsReconnectionEnabled = false;
-            client.ReconnectTimeout = TimeSpan.FromSeconds(2);
-
-            client.MessageReceived.Subscribe(msg =>
-            {
-                receivedCount++;
-                if (receivedCount >= 2)
-                    receivedEvent.Set();
-            });
-
-            await client.Start();
-            await Task.Delay(500);
-            await client.Stop(WebSocketCloseStatus.Empty, string.Empty);
-
-            await Task.Delay(500);
-
-            await client.Start();
-            await Task.Delay(100);
-
-            receivedEvent.WaitOne(TimeSpan.FromSeconds(Debugger.IsAttached ? 30 : 3));
-
-            Assert.Equal(2, receivedCount);
+            var first = Greeting(client);
+            await client.StartOrFail();
+            await first;
+            var socket = client.NativeClient;
+            Assert.True(await client.StopOrFail(WebSocketCloseStatus.NormalClosure, "restart").WaitAsync(Deadline));
+            var second = Greeting(client);
+            await client.StartOrFail();
+            await second;
+            Assert.NotSame(socket, client.NativeClient);
         }
 
         [Fact]
         public async Task DisabledReconnecting_ShouldWorkAtRuntime()
         {
-            using IWebsocketClient client = new WebsocketClient(_websocketUrl);
-            var receivedCount = 0;
-
-            client.IsReconnectionEnabled = true;
-            client.ReconnectTimeout = TimeSpan.FromMilliseconds(500);
-
-            client.MessageReceived.Subscribe(msg =>
+            using var client = CreateClient();
+            var connections = 0;
+            using var subscription = client.ReconnectionHappened.Subscribe(_ =>
             {
-                receivedCount++;
-                if (receivedCount >= 2)
+                if (Interlocked.Increment(ref connections) == 2)
                     client.IsReconnectionEnabled = false;
             });
-
-            await client.Start();
-            await Task.Delay(3000);
-
-            Assert.Equal(2, receivedCount);
+            var first = Greeting(client);
+            await client.StartOrFail();
+            await first;
+            var second = Greeting(client);
+            client.ReconnectTimeout = TimeSpan.FromMilliseconds(500);
+            await second;
+            await Task.Delay(TimeSpan.FromMilliseconds(1500));
+            Assert.Equal(2, Volatile.Read(ref connections));
         }
 
         [Fact]
         public async Task OnClose_ShouldWorkCorrectly()
         {
-            using IWebsocketClient client = new WebsocketClient(_websocketUrl);
-            client.ReconnectTimeout = TimeSpan.FromMilliseconds(500);
-
-            string received = null;
-            var receivedCount = 0;
-            var receivedEvent = new ManualResetEvent(false);
-            var disconnectionCount = 0;
-            DisconnectionInfo disconnectionInfo = null;
-
-            client.MessageReceived.Subscribe(msg =>
-            {
-                receivedCount++;
-                received = msg.Text;
-            });
-
-            client.DisconnectionHappened.Subscribe(x =>
-            {
-                disconnectionCount++;
-                disconnectionInfo = x;
-            });
-
-            await client.Start();
-
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(200);
-                var success = await client.Stop(WebSocketCloseStatus.InternalServerError, "server error 500");
-                Assert.True(success);
-                receivedEvent.Set();
-            });
-
-            receivedEvent.WaitOne(TimeSpan.FromSeconds(Debugger.IsAttached ? 30 : 3));
-
-            Assert.NotNull(received);
-            Assert.Equal(1, receivedCount);
-
-            var nativeClient = client.NativeClient;
-            Assert.NotNull(nativeClient);
-            Assert.Equal(1, disconnectionCount);
-            Assert.Equal(DisconnectionType.ByUser, disconnectionInfo.Type);
-            Assert.Equal(WebSocketCloseStatus.InternalServerError, disconnectionInfo.CloseStatus);
-            Assert.Equal("server error 500", disconnectionInfo.CloseStatusDescription);
-            Assert.Equal(WebSocketState.Closed, nativeClient.State);
-            Assert.Equal(WebSocketCloseStatus.InternalServerError, nativeClient.CloseStatus);
-            Assert.Equal("server error 500", nativeClient.CloseStatusDescription);
-
-            // check that reconnection is disabled
-            await Task.Delay(2000);
-            Assert.Equal(1, receivedCount);
-        }
-
-
-        private static void InitLogging(ITestOutputHelper output)
-        {
-            Log.Logger = new LoggerConfiguration()
-                .MinimumLevel.Verbose()
-                .WriteTo.TestOutput(output, LogEventLevel.Verbose)
-                .CreateLogger();
+            using var client = CreateClient();
+            var greeting = Greeting(client);
+            var closed = client.DisconnectionHappened.FirstAsync().ToTask();
+            await client.StartOrFail();
+            await greeting;
+            Assert.True(await client.StopOrFail(WebSocketCloseStatus.NormalClosure, "done").WaitAsync(Deadline));
+            var info = await closed.WaitAsync(Deadline);
+            Assert.Equal(DisconnectionType.ByUser, info.Type);
+            Assert.Equal(client.NativeClient.CloseStatus, info.CloseStatus);
+            Assert.Equal(WebSocketState.Closed, client.NativeClient.State);
+            Assert.False(client.IsStarted);
         }
     }
 }

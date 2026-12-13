@@ -115,7 +115,8 @@ async Task Measure(int size, int parts)
     finally
     {
         finished.TrySetResult();
-        await app.StopAsync(token);
+        // The measurement deadline may already have expired.
+        await app.StopAsync(TimeSpan.FromSeconds(5));
     }
 }
 

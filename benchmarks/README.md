@@ -98,12 +98,16 @@ Use the Ratio and Allocated columns for the quick answer. Values below 1.00 in R
 
 ### Queued Request Messages
 
-`RequestMessageBenchmarks` measures the queued text-send request envelope. The public `Send(string)` API is unchanged, but the internal queue item is now a value type instead of a small class hierarchy.
+`RequestMessageBenchmarks` enqueues one text request and immediately reads it back.
+Both channels allow multiple writers and one reader. The baseline uses the historical
+class implementation. The current case uses the production 32-byte struct on x64.
+These results use BenchmarkDotNet 0.15.8 `ShortRun` on .NET 10.0.12 (SDK 10.0.401).
+Use `QueuedSendBenchmarks` to measure the public send calls with queue growth.
 
-| Scenario | Mean | Allocated | Impact |
-| --- | ---: | ---: | --- |
-| Before: class request envelope | 31.54 ns | 24 B | baseline |
-| Current: struct request envelope | 29.65 ns | 0 B | removes one allocation per queued text request |
+| Request type | Mean | Allocated per operation |
+| --- | ---: | ---: |
+| Historical class | 28.42 ns | 24 B |
+| Production struct | 24.53 ns | 0 B |
 
 ### Multi-Segment Send Framing
 

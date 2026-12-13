@@ -22,6 +22,8 @@
 
 	<ItemGroup>
 		<ProjectReference Include="..\..\src\Websocket.Client\Websocket.Client.csproj" />
+		<!-- Measure the actual internal queue item. Keep its source free of other internal dependencies. -->
+		<Compile Include="..\..\src\Websocket.Client\RequestMessage.cs" Link="RequestMessage.cs" />
 	</ItemGroup>
 
 </Project>

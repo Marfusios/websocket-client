@@ -2,11 +2,13 @@
 using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Net.WebSockets;
 using System.Reactive.Linq;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Websocket.Client.Exceptions;
 using Websocket.Client.Tests.TestServer;
 using Xunit;
 using Xunit.Abstractions;
@@ -135,36 +137,141 @@ namespace Websocket.Client.Tests
             Assert.Equal(14, received[1]);
         }
 
+        [Theory]
+        [Trait("Cat", "Sending")]
+        [InlineData(false, 0)]
+        [InlineData(true, 0)]
+        [InlineData(false, 8192)]
+        [InlineData(true, 8192)]
+        [InlineData(false, 8193)]
+        [InlineData(true, 8193)]
+        public async Task Sequence_SendPreservesPayloadAndCompletesOnlyLastFrame(bool text, int length)
+        {
+            var expectedFrames = length <= 8192 ? 1 : 2;
+            var socket = new RecordingWebSocket(expectedFrames);
+            using var client = new WebsocketClient(new Uri("ws://localhost"), null,
+                (_, _) => Task.FromResult<WebSocket>(socket));
+            await client.StartOrFail();
+            var first = Encoding.UTF8.GetBytes(new string('a', length / 2));
+            var last = Encoding.UTF8.GetBytes(new string('b', length - first.Length));
+            var sequence = CreateSequence(first, last);
+            Assert.True(text ? client.SendAsText(sequence) : client.Send(sequence));
+            await socket.WaitForSendsAsync();
+            var frames = socket.SentFrames;
+            Assert.Equal(expectedFrames, frames.Count);
+            Assert.All(frames, f => Assert.Equal(text ? WebSocketMessageType.Text : WebSocketMessageType.Binary, f.MessageType));
+            Assert.True(frames[^1].EndOfMessage);
+            if (expectedFrames == 2)
+            {
+                Assert.False(frames[0].EndOfMessage);
+                Assert.Equal(first, frames[0].Payload);
+                Assert.Equal(last, frames[1].Payload);
+            }
+            else
+            {
+                Assert.Equal(first.Concat(last), frames[0].Payload);
+            }
+        }
+
         [Fact]
         [Trait("Cat", "Sending")]
-        public async Task SendSequenceMessage_MultipleSegments_ShouldCompleteFinalSegmentWithoutEmptyFrame()
+        public void Send_RejectsDefaultStructsAndAcceptsBackedEmptyPayloads()
         {
-            var socket = new RecordingWebSocket(expectedSendFrames: 2);
-            using var client = new WebsocketClient(
-                new Uri("wss://example.com"),
-                null,
-                (_, _) => Task.FromResult<WebSocket>(socket))
-            {
-                ErrorReconnectTimeout = null,
-                IsReconnectionEnabled = false,
-                ReconnectTimeout = null
-            };
+            using var client = new WebsocketClient(new Uri("ws://localhost"));
+            Assert.Throws<WebsocketBadInputException>(() => client.Send((byte[])null));
+            Assert.Throws<WebsocketBadInputException>(() => client.SendAsText((byte[])null));
+            Assert.Throws<WebsocketBadInputException>(() => client.Send(default(ArraySegment<byte>)));
+            Assert.Throws<WebsocketBadInputException>(() => client.SendAsText(default(ArraySegment<byte>)));
+            Assert.Throws<WebsocketBadInputException>(() => client.Send(default(ReadOnlySequence<byte>)));
+            Assert.Throws<WebsocketBadInputException>(() => client.SendAsText(default(ReadOnlySequence<byte>)));
+            Assert.True(client.Send(ArraySegment<byte>.Empty));
+            Assert.True(client.SendAsText(ArraySegment<byte>.Empty));
+            Assert.True(client.Send(ReadOnlySequence<byte>.Empty));
+            Assert.True(client.SendAsText(ReadOnlySequence<byte>.Empty));
+        }
 
-            await client.Start();
-
-            var sequence = CreateSequence([10, 14], [15, 16]);
-
-            Assert.True(client.Send(sequence));
+        [Fact]
+        [Trait("Cat", "Sending")]
+        public async Task SendAsText_PreservesUtf8AcrossEmptyAndSplitSegments()
+        {
+            var socket = new RecordingWebSocket(expectedSendFrames: 1);
+            using var client = new WebsocketClient(new Uri("ws://localhost"), null,
+                (_, _) => Task.FromResult<WebSocket>(socket));
+            await client.StartOrFail();
+            var bytes = Encoding.UTF8.GetBytes("€");
+            Assert.True(client.SendAsText(CreateSequence([], bytes[..1], [], bytes[1..], [])));
             await socket.WaitForSendsAsync();
+            var frame = Assert.Single(socket.SentFrames);
+            Assert.True(frame.EndOfMessage);
+            Assert.Equal(WebSocketMessageType.Text, frame.MessageType);
+            Assert.Equal(bytes, frame.Payload);
+        }
+
+        [Theory]
+        [Trait("Cat", "Sending")]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task PendingSequenceWrite_HoldsSendLockAndAllowsNextSendAfterCompletion(bool fail)
+        {
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var socket = new RecordingWebSocket(expectedSendFrames: fail ? 1 : 2)
+            {
+                BeforeRecord = async token =>
+                {
+                    if (!entered.TrySetResult()) return;
+                    await release.Task.WaitAsync(token);
+                    if (fail) throw new WebSocketException("write failed");
+                }
+            };
+            using var client = new WebsocketClient(new Uri("ws://localhost"), null,
+                (_, _) => Task.FromResult<WebSocket>(socket));
+            await client.StartOrFail();
+            Assert.True(client.SendAsText(CreateSequence([65], [66])));
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var next = client.SendInstant("next");
+            Assert.False(next.IsCompleted);
+            Assert.Empty(socket.SentFrames);
+            release.SetResult();
+            await next.WaitAsync(TimeSpan.FromSeconds(5));
 
             var frames = socket.SentFrames;
-            Assert.Equal(2, frames.Count);
-            Assert.Equal(WebSocketMessageType.Binary, frames[0].MessageType);
-            Assert.False(frames[0].EndOfMessage);
-            Assert.Equal([10, 14], frames[0].Payload);
-            Assert.Equal(WebSocketMessageType.Binary, frames[1].MessageType);
-            Assert.True(frames[1].EndOfMessage);
-            Assert.Equal([15, 16], frames[1].Payload);
+            Assert.Equal(fail ? 1 : 2, frames.Count);
+            if (!fail) Assert.Equal(new byte[] { 65, 66 }, frames[0].Payload);
+            Assert.Equal("next", Encoding.UTF8.GetString(frames[^1].Payload));
+        }
+
+        [Fact]
+        [Trait("Cat", "Sending")]
+        public async Task SendAsText_PreservesNonArrayMemoryAndOffsets()
+        {
+            using var memory = new TestMemoryManager();
+            var socket = new RecordingWebSocket(expectedSendFrames: 2);
+            using var client = new WebsocketClient(new Uri("ws://localhost"), null,
+                (_, _) => Task.FromResult<WebSocket>(socket));
+            await client.StartOrFail();
+
+            Assert.True(client.SendAsText(new ReadOnlySequence<byte>(memory.Memory.Slice(1, 2))));
+            Assert.True(client.SendAsText(new ArraySegment<byte>(new byte[] { 0, 65, 66, 0 }, 1, 2)));
+            await socket.WaitForSendsAsync();
+
+            Assert.Equal(2, socket.SentFrames.Count);
+            Assert.All(socket.SentFrames, frame =>
+            {
+                Assert.Equal(WebSocketMessageType.Text, frame.MessageType);
+                Assert.True(frame.EndOfMessage);
+                Assert.Equal(new byte[] { 65, 66 }, frame.Payload);
+            });
+        }
+
+        private sealed class TestMemoryManager : MemoryManager<byte>
+        {
+            private readonly byte[] _bytes = { 0, 65, 66, 0 };
+            public override Span<byte> GetSpan() => _bytes;
+            public override MemoryHandle Pin(int elementIndex = 0) => throw new NotSupportedException();
+            public override void Unpin() { }
+            protected override void Dispose(bool disposing) { }
         }
 
         [Fact]
@@ -345,10 +452,13 @@ namespace Websocket.Client.Tests
                 return Task.CompletedTask;
             }
 
-            public override ValueTask SendAsync(ReadOnlyMemory<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken)
+            public Func<CancellationToken, Task> BeforeRecord { get; init; }
+
+            public override async ValueTask SendAsync(ReadOnlyMemory<byte> buffer, WebSocketMessageType messageType, bool endOfMessage, CancellationToken cancellationToken)
             {
+                // Consume the bytes only once the transport is ready to complete the write.
+                if (BeforeRecord != null) await BeforeRecord(cancellationToken);
                 RecordSend(buffer, messageType, endOfMessage);
-                return ValueTask.CompletedTask;
             }
 
             private void RecordSend(ReadOnlyMemory<byte> buffer, WebSocketMessageType messageType, bool endOfMessage)

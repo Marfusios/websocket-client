@@ -51,7 +51,7 @@ public class SendSequenceFramingBenchmarks
     }
 
     [Benchmark]
-    public int Current_FinalSegmentCompletesMessage()
+    public int Streaming_FinalSegmentCompletesMessage()
     {
         ResetObservedState();
 
@@ -70,6 +70,24 @@ public class SendSequenceFramingBenchmarks
         }
 
         SendFrame(current, endOfMessage: true);
+        return _observedFrames + _observedBytes + (_observedEndOfMessage ? 1 : 0);
+    }
+
+    [Benchmark]
+    public int Coalesced_SingleFrame()
+    {
+        ResetObservedState();
+        var length = (int)_payload.Length;
+        var bytes = ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            _payload.CopyTo(bytes.AsSpan(0, length));
+            SendFrame(bytes.AsMemory(0, length), endOfMessage: true);
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(bytes);
+        }
         return _observedFrames + _observedBytes + (_observedEndOfMessage ? 1 : 0);
     }
 

@@ -13,25 +13,30 @@ namespace Websocket.Client
 {
     public partial class WebsocketClient
     {
-        private readonly Channel<RequestMessage> _messagesTextToSendQueue = Channel.CreateUnbounded<RequestMessage>(new UnboundedChannelOptions()
-        {
-            SingleReader = true,
-            SingleWriter = false
-        });
-        private readonly Channel<ReadOnlySequence<byte>> _messagesBinaryToSendQueue = Channel.CreateUnbounded<ReadOnlySequence<byte>>(new UnboundedChannelOptions()
-        {
-            SingleReader = true,
-            SingleWriter = false
-        });
+        // A stopped client or a failed connection attempt retires the whole pair.
+        // Old writers and readers can never access a subsequent attempt's messages.
+        private volatile SendQueues? _queues = new SendQueues();
 
-        private bool _sendersStarted;
+        private sealed class SendQueues
+        {
+            public readonly Channel<RequestMessage> Text = CreateQueue<RequestMessage>();
+            public readonly Channel<ReadOnlySequence<byte>> Binary = CreateQueue<ReadOnlySequence<byte>>();
+            public volatile TaskCompletionSource<Connection?> Ready = NewReadySignal();
+            public volatile Task? TextSender;
+            public volatile Task? BinarySender;
+            public long QueuedBytes;
+
+            private static Channel<T> CreateQueue<T>() =>
+                Channel.CreateUnbounded<T>(new UnboundedChannelOptions { SingleReader = true });
+        }
+
         private static readonly byte[] _emptyArray = Array.Empty<byte>();
 
         /// <inheritdoc />
-        public bool TextSenderRunning { get; private set; }
+        public bool TextSenderRunning => _queues?.TextSender?.IsCompleted == false;
 
         /// <inheritdoc />
-        public bool BinarySenderRunning { get; private set; }
+        public bool BinarySenderRunning => _queues?.BinarySender?.IsCompleted == false;
 
         /// <summary>
         /// Send text message to the websocket channel. 
@@ -43,7 +48,7 @@ namespace Websocket.Client
         {
             Validations.Validations.ValidateInput(message, nameof(message));
 
-            return _messagesTextToSendQueue.Writer.TryWrite(RequestMessage.TextMessage(message));
+            return Enqueue(RequestMessage.TextMessage(message));
         }
 
         /// <summary>
@@ -56,7 +61,7 @@ namespace Websocket.Client
         {
             Validations.Validations.ValidateInput(message, nameof(message));
 
-            return _messagesBinaryToSendQueue.Writer.TryWrite(new ReadOnlySequence<byte>(message));
+            return Enqueue(new ReadOnlySequence<byte>(message));
         }
 
         /// <summary>
@@ -69,7 +74,7 @@ namespace Websocket.Client
         {
             Validations.Validations.ValidateInput(message, nameof(message));
 
-            return _messagesBinaryToSendQueue.Writer.TryWrite(new ReadOnlySequence<byte>(message));
+            return Enqueue(new ReadOnlySequence<byte>(message));
         }
 
         /// <summary>
@@ -82,7 +87,7 @@ namespace Websocket.Client
         {
             Validations.Validations.ValidateInput(message, nameof(message));
 
-            return _messagesBinaryToSendQueue.Writer.TryWrite(message);
+            return Enqueue(message);
         }
 
         /// <summary>
@@ -96,7 +101,7 @@ namespace Websocket.Client
         {
             Validations.Validations.ValidateInput(message, nameof(message));
 
-            return SendInternalSynchronized(RequestMessage.TextMessage(message));
+            return SendInstantInternal(RequestMessage.TextMessage(message));
         }
 
         /// <summary>
@@ -108,7 +113,7 @@ namespace Websocket.Client
         /// <param name="message">Message to be sent</param>
         public Task SendInstant(byte[] message)
         {
-            return SendInternalSynchronized(message);
+            return SendInstantInternal(message);
         }
 
         /// <summary>
@@ -122,7 +127,7 @@ namespace Websocket.Client
         {
             Validations.Validations.ValidateInput(message, nameof(message));
 
-            return _messagesTextToSendQueue.Writer.TryWrite(RequestMessage.BinaryMessage(message));
+            return Enqueue(RequestMessage.BinaryMessage(message));
         }
 
         /// <summary>
@@ -136,7 +141,7 @@ namespace Websocket.Client
         {
             Validations.Validations.ValidateInput(message, nameof(message));
 
-            return _messagesTextToSendQueue.Writer.TryWrite(RequestMessage.BinarySegmentMessage(message));
+            return Enqueue(RequestMessage.BinarySegmentMessage(message));
         }
 
         /// <summary>
@@ -150,7 +155,7 @@ namespace Websocket.Client
         {
             Validations.Validations.ValidateInput(message, nameof(message));
 
-            return _messagesTextToSendQueue.Writer.TryWrite(RequestMessage.BinarySequenceMessage(message));
+            return Enqueue(RequestMessage.BinarySequenceMessage(message));
         }
 
         /// <summary>
@@ -166,109 +171,123 @@ namespace Websocket.Client
         }
 
 
-        private async Task SendTextFromQueue()
+        private const long QueueBudget = 64L * 1024 * 1024;
+
+        private static TaskCompletionSource<Connection?> NewReadySignal() =>
+            new TaskCompletionSource<Connection?>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        // Account for small and empty items too, so both item count and payload are bounded.
+        private static long Cost(ReadOnlySequence<byte> message) => Math.Max(256, message.Length);
+        private static long Cost(RequestMessage message) => Math.Max(256, message.Type switch
         {
-            TextSenderRunning = true;
-            try
+            RequestMessageType.Text => 2L * message.Text!.Length,
+            RequestMessageType.Binary => message.Binary!.Length,
+            RequestMessageType.BinarySegment => message.BinarySegment.Count,
+            _ => message.BinarySequence.Length
+        });
+
+        private bool Enqueue(RequestMessage message)
+        {
+            var queues = _queues;
+            return queues != null && TryEnqueue(queues, queues.Text.Writer, message, Cost(message));
+        }
+
+        private bool Enqueue(ReadOnlySequence<byte> message)
+        {
+            var queues = _queues;
+            return queues != null && TryEnqueue(queues, queues.Binary.Writer, message, Cost(message));
+        }
+
+        private static bool TryEnqueue<T>(SendQueues queues, ChannelWriter<T> writer, T message, long cost)
+        {
+            if (cost > QueueBudget)
+                return false;
+
+            if (Interlocked.Add(ref queues.QueuedBytes, cost) <= QueueBudget && writer.TryWrite(message))
+                return true;
+
+            Interlocked.Add(ref queues.QueuedBytes, -cost);
+            return false;
+        }
+
+        // Called with _stateGate held. Each channel has exactly one reader.
+        private void StartSenders(Connection connection)
+        {
+            var queues = _queues!;
+            if (queues.TextSender == null)
             {
-                while (await _messagesTextToSendQueue.Reader.WaitToReadAsync())
+                queues.TextSender = Task.Run(() => SendFromQueue(queues, queues.Text.Reader, Cost, SendInternal));
+                queues.BinarySender = Task.Run(() => SendFromQueue(queues, queues.Binary.Reader, Cost,
+                    (socket, bytes) => SendInternal(socket, bytes, WebSocketMessageType.Binary)));
+            }
+            queues.Ready.TrySetResult(connection);
+        }
+
+        // Called with _stateGate held. A writer can notice a closed socket before
+        // the receive loop does. Only the lifecycle owner may stop the watchdog.
+        private void PauseSenders()
+        {
+            if (_queues is { } queues && queues.Ready.Task.IsCompleted)
+                queues.Ready = NewReadySignal();
+        }
+
+        private void DiscardQueues()
+        {
+            var queues = _queues;
+            _queues = null;
+            if (queues == null)
+                return;
+
+            queues.Text.Writer.TryComplete();
+            queues.Binary.Writer.TryComplete();
+            queues.Ready.TrySetResult(null);
+        }
+
+        private async Task SendFromQueue<T>(SendQueues queues, ChannelReader<T> reader, Func<T, long> cost,
+            Func<Connection, T, Task> send)
+        {
+            while (await reader.WaitToReadAsync().ConfigureAwait(false))
+            {
+                while (reader.TryRead(out var message))
                 {
-                    while (_messagesTextToSendQueue.Reader.TryRead(out var message))
+                    try
                     {
-                        try
+                        while (true)
                         {
-                            await SendInternalSynchronized(message).ConfigureAwait(false);
+                            var connection = await queues.Ready.Task.ConfigureAwait(false);
+                            if (connection == null || queues != _queues)
+                                return;
+                            using (await connection.SendLock.LockAsync().ConfigureAwait(false))
+                            {
+                                if (connection != _connection || connection.Closing)
+                                    continue;
+                                if (connection.Socket?.State != WebSocketState.Open)
+                                {
+                                    lock (_stateGate)
+                                    {
+                                        if (connection == _connection)
+                                            PauseSenders();
+                                    }
+                                    continue;
+                                }
+                                await send(connection, message).ConfigureAwait(false);
+                                break;
+                            }
                         }
-                        catch (Exception e)
-                        {
-                            _logger.LogError(e, LogPrefix + "Failed to send text message: '{message}'. Error: {error}", Name, message, e.Message);
-                        }
+                    }
+                    catch (Exception e)
+                    {
+                        _logger.LogError(e, LogPrefix + "Failed to send queued message", Name);
+                    }
+                    finally
+                    {
+                        Interlocked.Add(ref queues.QueuedBytes, -cost(message));
                     }
                 }
             }
-            catch (TaskCanceledException e)
-            {
-                // task was canceled, ignore
-                _logger.LogDebug(e, LogPrefix + "Sending text thread failed, error: {error}. Shutting down.", Name, e.Message);
-            }
-            catch (OperationCanceledException e)
-            {
-                // operation was canceled, ignore
-                _logger.LogDebug(e, LogPrefix + "Sending text thread failed, error: {error}. Shutting down.", Name, e.Message);
-            }
-            catch (Exception e)
-            {
-                if (_disposing)
-                {
-                    // disposing/canceling, do nothing and exit
-                    _logger.LogDebug(e, LogPrefix + "Sending text thread failed, error: {error}. Shutting down.", Name, e.Message);
-                    TextSenderRunning = false;
-                    return;
-                }
-
-                _logger.LogDebug(e, LogPrefix + "Sending text thread failed, error: {error}. Creating a new sending thread.", Name, e.Message);
-                StartBackgroundThreadForSendingText();
-            }
-            TextSenderRunning = false;
         }
 
-        private async Task SendBinaryFromQueue()
-        {
-            BinarySenderRunning = true;
-            try
-            {
-                while (await _messagesBinaryToSendQueue.Reader.WaitToReadAsync())
-                {
-                    while (_messagesBinaryToSendQueue.Reader.TryRead(out var message))
-                    {
-                        try
-                        {
-                            await SendInternalSynchronized(message).ConfigureAwait(false);
-                        }
-                        catch (Exception e)
-                        {
-                            _logger.LogError(e, LogPrefix + "Failed to send binary message: '{message}'. Error: {error}", Name, message, e.Message);
-                        }
-                    }
-                }
-            }
-            catch (TaskCanceledException e)
-            {
-                // task was canceled, ignore
-                _logger.LogDebug(e, LogPrefix + "Sending binary thread failed, error: {error}. Shutting down.", Name, e.Message);
-            }
-            catch (OperationCanceledException e)
-            {
-                // operation was canceled, ignore
-                _logger.LogDebug(e, LogPrefix + "Sending binary thread failed, error: {error}. Shutting down.", Name, e.Message);
-            }
-            catch (Exception e)
-            {
-                if (_disposing)
-                {
-                    // disposing/canceling, do nothing and exit
-                    _logger.LogDebug(e, LogPrefix + "Sending binary thread failed, error: {error}. Shutting down.", Name, e.Message);
-                    BinarySenderRunning = false;
-                    return;
-                }
-
-                _logger.LogDebug(e, LogPrefix + "Sending binary thread failed, error: {error}. Creating a new sending thread.", Name, e.Message);
-                StartBackgroundThreadForSendingBinary();
-            }
-            BinarySenderRunning = false;
-        }
-
-        private void StartBackgroundThreadForSendingText()
-        {
-            _ = Task.Run(SendTextFromQueue);
-        }
-
-        private void StartBackgroundThreadForSendingBinary()
-        {
-            _ = Task.Run(SendBinaryFromQueue);
-        }
-
-        private async Task SendInternalSynchronized(RequestMessage message)
+        private async Task SendInstantInternal(RequestMessage message)
         {
             var connection = _connection;
             if (connection?.Socket == null)
@@ -280,19 +299,7 @@ namespace Websocket.Client
             }
         }
 
-        private async Task SendInternalSynchronized(ReadOnlySequence<byte> message)
-        {
-            var connection = _connection;
-            if (connection?.Socket == null)
-                return;
-            using (await connection.SendLock.LockAsync().ConfigureAwait(false))
-            {
-                if (!connection.Closing)
-                    await SendInternal(connection, message, WebSocketMessageType.Binary).ConfigureAwait(false);
-            }
-        }
-
-        private async Task SendInternalSynchronized(ReadOnlyMemory<byte> message)
+        private async Task SendInstantInternal(ReadOnlyMemory<byte> message)
         {
             var connection = _connection;
             if (connection?.Socket == null)

@@ -242,8 +242,6 @@ namespace Websocket.Client
                 if (IsRunning)
                     _exit = DisconnectionInfo.Create(DisconnectionType.Exit, connection!.Socket, null);
                 DetachConnection();
-                _messagesTextToSendQueue.Writer.TryComplete();
-                _messagesBinaryToSendQueue.Writer.TryComplete();
             }
 
             try
@@ -385,6 +383,8 @@ namespace Websocket.Client
             if (_connection != null)
                 BeginClose(_connection);
             _connection = replacement;
+            if (replacement == null)
+                DiscardQueues();
         }
 
         private void BeginClose(Connection connection)
@@ -395,6 +395,7 @@ namespace Websocket.Client
                     return;
                 connection.Closing = true;
                 connection.Timer?.Dispose();
+                PauseSenders();
             }
         }
 
@@ -482,6 +483,7 @@ namespace Websocket.Client
             {
                 if (_connection != connection)
                     return;
+                _queues ??= new SendQueues();
             }
 
             WebSocket socket;
@@ -494,8 +496,12 @@ namespace Websocket.Client
             }
             catch (Exception e)
             {
-                if (_connection != connection)
-                    return;
+                lock (_stateGate)
+                {
+                    if (_connection != connection)
+                        return;
+                    DiscardQueues();
+                }
 
                 var info = DisconnectionInfo.Create(DisconnectionType.Error, null, e);
                 Publish(_disconnectedSubject, info);
@@ -521,12 +527,7 @@ namespace Websocket.Client
                     connection.LastReceived = DateTime.UtcNow.Ticks;
                     connection.Socket = socket;
                     SetWatchdog(connection);
-                    if (!_sendersStarted)
-                    {
-                        _sendersStarted = true;
-                        StartBackgroundThreadForSendingText();
-                        StartBackgroundThreadForSendingBinary();
-                    }
+                    StartSenders(connection);
                 }
             }
 
@@ -562,6 +563,7 @@ namespace Websocket.Client
             var token = connection.Token;
             Exception? error = null;
             DisconnectionInfo? serverClose = null;
+            const int maxMessageBytes = 64 * 1024 * 1024;
             try
             {
                 const int chunkSize = 1024 * 4;
@@ -580,16 +582,23 @@ namespace Websocket.Client
 
                         while (true)
                         {
+                            // At the limit allow an empty final continuation without growing the pool.
+                            var remaining = maxMessageBytes - receiveBuffer.WrittenSegment.Count;
 #if NETSTANDARD2_0
-                            var buffer = receiveBuffer.GetSegment(chunkSize);
+                            var buffer = remaining == 0 ? new ArraySegment<byte>(new byte[1]) :
+                                receiveBuffer.GetSegment(Math.Min(chunkSize, remaining));
                             result = await client.ReceiveAsync(buffer, token).ConfigureAwait(false);
 #else
-                            var buffer = receiveBuffer.GetMemory(chunkSize);
+                            var buffer = remaining == 0 ? new Memory<byte>(new byte[1]) :
+                                receiveBuffer.GetMemory(Math.Min(chunkSize, remaining));
                             result = await client.ReceiveAsync(buffer, token).ConfigureAwait(false);
 #endif
 
                             if (_connection != connection)
                                 return;
+                            if (result.Count > remaining)
+                                throw new WebsocketException("Incoming WebSocket message exceeded 64 MiB.");
+
                             receiveBuffer.Advance(result.Count);
 
                             if (result.EndOfMessage)
@@ -666,6 +675,12 @@ namespace Websocket.Client
                 : ReconnectionType.Lost;
             if (type == ReconnectionType.Lost && LostReconnectTimeout is TimeSpan delay && delay != TimeSpan.Zero)
             {
+                lock (_stateGate)
+                {
+                    if (_connection != connection)
+                        return;
+                    DiscardQueues();
+                }
                 try
                 {
                     await Task.Delay(delay, token).ConfigureAwait(false);

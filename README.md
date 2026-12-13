@@ -114,6 +114,32 @@ await client.Reconnect();
 ```
 
 
+### Queue and message limits
+
+`Send` and `SendAsText` return `true` when the queue accepts the message. This does
+not guarantee delivery. Both queues share a 64 MiB budget per client, counting
+UTF-16 storage for strings and payload length for bytes, with a minimum charge of
+256 bytes per item. A full or completed queue returns `false`. A single item over
+the budget never fits. `SendInstant` bypasses this queue.
+
+You can queue messages before the first `Start()` and during a connection
+attempt. Stopping (even before the first start), a failed attempt or a delay
+after a lost connection discards unsent messages. Until another attempt starts,
+queued sends return `false`. Messages queued during a successful attempt can
+precede sends from `ReconnectionHappened`, including authentication.
+Messages queued during a server close can reach the next socket if the
+immediate reconnect succeeds. An instant send stays on its original socket.
+
+Queued byte buffers are borrowed until the send finishes. Keep them unchanged.
+For reusable arrays, awaiting `SendInstant(byte[])` gives a completion boundary.
+
+When stopping, the client gives the close handshake and any pending write five
+seconds to finish before cancelling them. A custom socket must honor cancellation.
+
+The client accepts incoming messages up to 64 MiB across all fragments. A larger
+message triggers a `Lost` disconnection with an exception and follows the normal
+reconnection policy. The client never publishes a partial message.
+
 ### Reconnecting
 
 A built-in reconnection invokes after 1 minute (default) of not receiving any messages from the server. 

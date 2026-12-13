@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Linq;
+using System.Net.Sockets;
 using System.Net.WebSockets;
 using System.Threading;
 using System.Threading.Tasks;
@@ -90,6 +91,52 @@ namespace Websocket.Client.Tests
             var expectedReconnection = cancelClosing ? ReconnectionType.Lost : ReconnectionType.ByServer;
             Assert.Equal(reconnectionEnabled ? new[] { ReconnectionType.Initial, expectedReconnection } :
                 new[] { ReconnectionType.Initial }, reconnections.Select(x => x.Type));
+        }
+
+        [Fact]
+        public async Task RealServerClose_CancelReconnection_MustPreventNewHandshake()
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            using var server = new RawWebSocketServer();
+            var attempts = 0;
+
+            using var client = new WebsocketClient(server.Url, () => { Interlocked.Increment(ref attempts); return new ClientWebSocket(); })
+            { ReconnectTimeout = null, ErrorReconnectTimeout = null };
+            var disconnected = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var subscription = client.DisconnectionHappened.Subscribe(info =>
+            {
+                if (info.Type != DisconnectionType.ByServer) return;
+                info.CancelReconnection = true;
+                disconnected.TrySetResult(true);
+            });
+            var firstConnection = server.AcceptConnectionAsync(deadline.Token);
+            await client.StartOrFail().WaitAsync(deadline.Token);
+            using var first = await firstConnection;
+
+            // A real, valid, unmasked server close frame with status 1000.
+            await first.GetStream().WriteAsync(new byte[] { 0x88, 0x02, 0x03, 0xe8 }, deadline.Token);
+            await disconnected.Task.WaitAsync(deadline.Token);
+            // Finish the native close handshake: otherwise ClientWebSocket waits
+            // for TCP EOF before CloseOutputAsync returns, even with State=Closed.
+            var closeHeader = new byte[2];
+            await first.GetStream().ReadExactlyAsync(closeHeader, deadline.Token);
+            Assert.Equal(0x88, closeHeader[0]);
+            Assert.True((closeHeader[1] & 0x80) != 0);
+            var closeBody = new byte[(closeHeader[1] & 0x7f) + 4];
+            await first.GetStream().ReadExactlyAsync(closeBody, deadline.Token);
+            first.Client.Shutdown(SocketShutdown.Send);
+            using var observation = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+            observation.CancelAfter(TimeSpan.FromMilliseconds(500));
+            var unexpectedReconnect = false;
+            try
+            {
+                using var second = await server.AcceptConnectionAsync(observation.Token);
+                unexpectedReconnect = true;
+            }
+            catch (OperationCanceledException) when (!deadline.IsCancellationRequested) { }
+
+            Assert.False(unexpectedReconnect, "Native ClientWebSocket completed a second handshake despite CancelReconnection=true.");
+            Assert.Equal(1, attempts);
         }
 
         private static WebsocketClient CreateClient(Uri url, bool reconnectionEnabled)

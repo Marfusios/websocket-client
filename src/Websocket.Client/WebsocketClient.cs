@@ -247,10 +247,9 @@ namespace Websocket.Client
 
             try
             {
+                // Stop or reconnect owns any socket it already detached.
                 if (connection != null)
                     Retire(connection);
-                else
-                    _client?.Dispose();
             }
             finally
             {
@@ -451,6 +450,7 @@ namespace Websocket.Client
 
             var socket = connection?.Socket;
             var closed = false;
+            DisconnectionInfo info;
             try
             {
                 if (socket?.State == WebSocketState.Open)
@@ -470,11 +470,19 @@ namespace Websocket.Client
             }
             finally
             {
-                if (connection != null)
-                    Retire(connection, abort: !closed);
+                // A failed close can still carry a status. Read it before disposal.
+                try
+                {
+                    info = DisconnectionInfo.Create(DisconnectionType.ByUser, socket, null);
+                }
+                finally
+                {
+                    if (connection != null)
+                        Retire(connection, abort: !closed);
+                }
             }
 
-            Publish(_disconnectedSubject, DisconnectionInfo.Create(DisconnectionType.ByUser, socket, null));
+            Publish(_disconnectedSubject, info);
             return closed;
         }
 
@@ -551,6 +559,8 @@ namespace Websocket.Client
             {
                 // A failed observer does not invalidate a healthy socket.
                 _logger.LogError(e, LogPrefix + "Reconnection handler failed", Name);
+                if (_connection != connection)
+                    return;
                 var info = DisconnectionInfo.Create(DisconnectionType.Error, socket, e);
                 Publish(_disconnectedSubject, info);
                 if (failFast && !info.CancelReconnection)

@@ -554,6 +554,59 @@ public sealed class LifecycleTests
         Assert.True(listening);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stop_CapturesCloseStatusBeforeRetiringTheSocket(bool failClose)
+    {
+        var socket = new ScriptedSocket { RejectDisposedReads = true, FailClose = failClose };
+        using var client = Create((_, _) => Task.FromResult<WebSocket>(socket));
+        DisconnectionInfo? closed = null;
+        using var subscription = client.DisconnectionHappened.Subscribe(info => closed = info);
+        await client.StartOrFail();
+
+        Assert.Equal(!failClose, await client.Stop(WebSocketCloseStatus.NormalClosure, "done"));
+        Assert.Equal(DisconnectionType.ByUser, closed?.Type);
+        Assert.Equal(WebSocketCloseStatus.NormalClosure, closed?.CloseStatus);
+        Assert.Equal(1, socket.DisposeCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Stop_OwnsSocketDisposalEvenIfClientIsDisposed(bool duringClose)
+    {
+        var socket = new ScriptedSocket { HoldClose = duringClose };
+        using var client = Create((_, _) => Task.FromResult<WebSocket>(socket));
+        await client.StartOrFail();
+
+        var stop = client.StopOrFail(WebSocketCloseStatus.NormalClosure, "done");
+        await socket.Closing.Task.WaitAsync(Deadline);
+        if (duringClose) client.Dispose();
+        var disposalsBeforeRelease = socket.DisposeCount;
+        socket.ResumeClose.TrySetResult();
+        Assert.True(await stop.WaitAsync(Deadline));
+        client.Dispose();
+
+        if (duringClose) Assert.Equal(0, disposalsBeforeRelease);
+        Assert.Equal(1, socket.DisposeCount);
+    }
+
+    [Fact]
+    public async Task ThrowingInitialObserver_AfterDispose_DoesNotReadRetiredSocket()
+    {
+        var socket = new ScriptedSocket { RejectDisposedReads = true };
+        using var client = Create((_, _) => Task.FromResult<WebSocket>(socket));
+        using var observer = client.ReconnectionHappened.Subscribe(_ =>
+        {
+            client.Dispose();
+            throw new InvalidOperationException("after disposal");
+        });
+
+        await client.Start();
+        Assert.Equal(1, socket.DisposeCount);
+    }
+
     [Fact]
     public async Task Stop_CancelsBlockedSendWhenCloseCannotProgress()
     {
@@ -774,7 +827,10 @@ public sealed class LifecycleTests
         private WebSocketState _state = WebSocketState.Open;
         private WebSocketCloseStatus? _closeStatus;
         public ScriptedSocket(FirstReceive firstReceive = FirstReceive.Wait) => _firstReceive = firstReceive;
-        public override WebSocketCloseStatus? CloseStatus => _closeStatus;
+        public int DisposeCount => Volatile.Read(ref _disposed);
+        public bool RejectDisposedReads { get; init; }
+        public override WebSocketCloseStatus? CloseStatus => RejectDisposedReads && DisposeCount != 0
+            ? throw new ObjectDisposedException(nameof(ScriptedSocket)) : _closeStatus;
         public override string? CloseStatusDescription => _closeStatus.HasValue ? "audit close" : null;
         public TaskCompletionSource AbortedStateRead { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public void MarkAbortedWithoutEndingReceive() => _state = WebSocketState.Aborted;
@@ -795,28 +851,26 @@ public sealed class LifecycleTests
         }
         public override void Dispose()
         {
-            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            if (Interlocked.Increment(ref _disposed) != 1) return;
             _state = WebSocketState.Closed;
             _shutdown.Cancel();
             _shutdown.Dispose();
         }
-        public override Task CloseAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken token)
+        public override async Task CloseAsync(WebSocketCloseStatus closeStatus, string? statusDescription, CancellationToken token)
         {
-            if (BlockClose) return Task.Delay(Timeout.Infinite, token);
+            Closing.TrySetResult();
+            if (HoldClose) await ResumeClose.Task.WaitAsync(token);
+            if (BlockClose) await Task.Delay(Timeout.Infinite, token);
             _closeStatus = closeStatus;
+            if (FailClose) throw new WebSocketException("close failed after receiving status");
             _state = WebSocketState.Closed;
             if (Volatile.Read(ref _disposed) == 0) _shutdown.Cancel();
-            return Task.CompletedTask;
         }
         public bool HoldClose { get; init; }
         public TaskCompletionSource Closing { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource ResumeClose { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public override async Task CloseOutputAsync(WebSocketCloseStatus status, string? description, CancellationToken token)
-        {
-            Closing.TrySetResult();
-            if (HoldClose) await ResumeClose.Task.WaitAsync(token);
-            await CloseAsync(status, description, token);
-        }
+        public override Task CloseOutputAsync(WebSocketCloseStatus status, string? description, CancellationToken token) =>
+            CloseAsync(status, description, token);
 
         public override async Task<WebSocketReceiveResult> ReceiveAsync(ArraySegment<byte> buffer, CancellationToken token)
         {
@@ -862,6 +916,7 @@ public sealed class LifecycleTests
             return new ValueWebSocketReceiveResult(0, WebSocketMessageType.Close, true);
         }
         public bool BlockClose { get; init; }
+        public bool FailClose { get; init; }
         public bool HoldSend { get; init; }
         public TaskCompletionSource ResumeSend { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public ConcurrentQueue<byte> FirstBytes { get; } = new();

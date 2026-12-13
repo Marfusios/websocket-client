@@ -24,6 +24,7 @@ namespace Websocket.Client
             SingleWriter = false
         });
 
+        private bool _sendersStarted;
         private static readonly byte[] _emptyArray = Array.Empty<byte>();
 
         /// <inheritdoc />
@@ -161,7 +162,7 @@ namespace Websocket.Client
         {
             Validations.Validations.ValidateInput(message, nameof(message));
 
-            _messageReceivedSubject.OnNext(message);
+            Publish(_messageReceivedSubject, message);
         }
 
 
@@ -197,7 +198,7 @@ namespace Websocket.Client
             }
             catch (Exception e)
             {
-                if (_cancellationTotal?.IsCancellationRequested == true || _disposing)
+                if (_disposing)
                 {
                     // disposing/canceling, do nothing and exit
                     _logger.LogDebug(e, LogPrefix + "Sending text thread failed, error: {error}. Shutting down.", Name, e.Message);
@@ -243,7 +244,7 @@ namespace Websocket.Client
             }
             catch (Exception e)
             {
-                if (_cancellationTotal?.IsCancellationRequested == true || _disposing)
+                if (_disposing)
                 {
                     // disposing/canceling, do nothing and exit
                     _logger.LogDebug(e, LogPrefix + "Sending binary thread failed, error: {error}. Shutting down.", Name, e.Message);
@@ -259,44 +260,72 @@ namespace Websocket.Client
 
         private void StartBackgroundThreadForSendingText()
         {
-            _ = Task.Run(SendTextFromQueue, _cancellationTotal?.Token ?? CancellationToken.None);
+            _ = Task.Run(SendTextFromQueue);
         }
 
         private void StartBackgroundThreadForSendingBinary()
         {
-            _ = Task.Run(SendBinaryFromQueue, _cancellationTotal?.Token ?? CancellationToken.None);
+            _ = Task.Run(SendBinaryFromQueue);
         }
 
         private async Task SendInternalSynchronized(RequestMessage message)
         {
-            using (await _locker.LockAsync().ConfigureAwait(false))
+            var connection = _connection;
+            if (connection?.Socket == null)
+                return;
+            using (await connection.SendLock.LockAsync().ConfigureAwait(false))
             {
-                await SendInternal(message).ConfigureAwait(false);
+                if (!connection.Closing)
+                    await SendInternal(connection, message).ConfigureAwait(false);
             }
         }
 
-        private async Task SendInternal(RequestMessage message)
+        private async Task SendInternalSynchronized(ReadOnlySequence<byte> message)
+        {
+            var connection = _connection;
+            if (connection?.Socket == null)
+                return;
+            using (await connection.SendLock.LockAsync().ConfigureAwait(false))
+            {
+                if (!connection.Closing)
+                    await SendInternal(connection, message, WebSocketMessageType.Binary).ConfigureAwait(false);
+            }
+        }
+
+        private async Task SendInternalSynchronized(ReadOnlyMemory<byte> message)
+        {
+            var connection = _connection;
+            if (connection?.Socket == null)
+                return;
+            using (await connection.SendLock.LockAsync().ConfigureAwait(false))
+            {
+                if (!connection.Closing)
+                    await SendInternal(connection, message, WebSocketMessageType.Binary).ConfigureAwait(false);
+            }
+        }
+
+        private async Task SendInternal(Connection connection, RequestMessage message)
         {
             switch (message.Type)
             {
                 case RequestMessageType.Text:
-                    await SendTextMessage(message.Text!).ConfigureAwait(false);
+                    await SendTextMessage(connection, message.Text!).ConfigureAwait(false);
                     break;
                 case RequestMessageType.Binary:
-                    await SendBinaryMessage(message.Binary!).ConfigureAwait(false);
+                    await SendBinaryMessage(connection, message.Binary!).ConfigureAwait(false);
                     break;
                 case RequestMessageType.BinarySegment:
-                    await SendBinarySegmentMessage(message.BinarySegment).ConfigureAwait(false);
+                    await SendBinarySegmentMessage(connection, message.BinarySegment).ConfigureAwait(false);
                     break;
                 case RequestMessageType.BinarySequence:
-                    await SendBinarySequenceMessage(message.BinarySequence).ConfigureAwait(false);
+                    await SendBinarySequenceMessage(connection, message.BinarySequence).ConfigureAwait(false);
                     break;
                 default:
                     throw new ArgumentException($"Unknown message type: {message.Type}");
             }
         }
 
-        private async Task SendTextMessage(string text)
+        private async Task SendTextMessage(Connection connection, string text)
         {
             var encoding = GetEncoding();
             var byteCount = encoding.GetByteCount(text);
@@ -305,7 +334,7 @@ namespace Websocket.Client
             try
             {
                 var written = encoding.GetBytes(text, 0, text.Length, buffer, 0);
-                await SendInternal(buffer.AsMemory(0, written), WebSocketMessageType.Text).ConfigureAwait(false);
+                await SendInternal(connection, buffer.AsMemory(0, written), WebSocketMessageType.Text).ConfigureAwait(false);
             }
             finally
             {
@@ -313,52 +342,37 @@ namespace Websocket.Client
             }
         }
 
-        private async Task SendBinaryMessage(byte[] binary)
+        private async Task SendBinaryMessage(Connection connection, byte[] binary)
         {
             var payload = new ReadOnlyMemory<byte>(binary);
-            await SendInternal(payload, WebSocketMessageType.Text).ConfigureAwait(false);
+            await SendInternal(connection, payload, WebSocketMessageType.Text).ConfigureAwait(false);
         }
 
-        private async Task SendBinarySegmentMessage(ArraySegment<byte> segment)
+        private async Task SendBinarySegmentMessage(Connection connection, ArraySegment<byte> segment)
         {
-            await SendInternal(segment, WebSocketMessageType.Text).ConfigureAwait(false);
+            await SendInternal(connection, segment, WebSocketMessageType.Text).ConfigureAwait(false);
         }
 
-        private async Task SendBinarySequenceMessage(ReadOnlySequence<byte> sequence)
+        private async Task SendBinarySequenceMessage(Connection connection, ReadOnlySequence<byte> sequence)
         {
-            await SendInternal(sequence, WebSocketMessageType.Text).ConfigureAwait(false);
+            await SendInternal(connection, sequence, WebSocketMessageType.Text).ConfigureAwait(false);
         }
 
-        private async Task SendInternalSynchronized(ReadOnlySequence<byte> message)
-        {
-            using (await _locker.LockAsync().ConfigureAwait(false))
-            {
-                await SendInternal(message, WebSocketMessageType.Binary).ConfigureAwait(false);
-            }
-        }
-        private async Task SendInternalSynchronized(ReadOnlyMemory<byte> message)
-        {
-            using (await _locker.LockAsync().ConfigureAwait(false))
-            {
-                await SendInternal(message, WebSocketMessageType.Binary).ConfigureAwait(false);
-            }
-        }
-
-        private async Task SendInternal(ReadOnlySequence<byte> payload, WebSocketMessageType messageType)
+        private async Task SendInternal(Connection connection, ReadOnlySequence<byte> payload, WebSocketMessageType messageType)
         {
             if (payload.IsSingleSegment)
             {
-                await SendInternal(payload.First, messageType).ConfigureAwait(false);
+                await SendInternal(connection, payload.First, messageType).ConfigureAwait(false);
                 return;
             }
 
-            if (!CheckClientConnection(payload.Length))
+            if (!CheckClientConnection(connection, payload.Length))
             {
                 return;
             }
 
-            var client = _client!;
-            var cancellationToken = _cancellation?.Token ?? CancellationToken.None;
+            var client = connection.Socket!;
+            var cancellationToken = connection.Token;
             var segments = payload.GetEnumerator();
             if (!segments.MoveNext())
             {
@@ -397,15 +411,15 @@ namespace Websocket.Client
 #endif
         }
 
-        private async Task SendInternal(ReadOnlyMemory<byte> payload, WebSocketMessageType messageType)
+        private async Task SendInternal(Connection connection, ReadOnlyMemory<byte> payload, WebSocketMessageType messageType)
         {
-            if (!CheckClientConnection(payload.Length))
+            if (!CheckClientConnection(connection, payload.Length))
             {
                 return;
             }
 
-            var client = _client!;
-            var cancellationToken = _cancellation?.Token ?? CancellationToken.None;
+            var client = connection.Socket!;
+            var cancellationToken = connection.Token;
 
 #if NETSTANDARD2_0
             await SendAsync(client, payload, messageType, true, cancellationToken).ConfigureAwait(false);
@@ -430,9 +444,9 @@ namespace Websocket.Client
         }
 #endif
 
-        private bool CheckClientConnection(long length)
+        private bool CheckClientConnection(Connection connection, long length)
         {
-            if (!IsClientConnected())
+            if (connection.Socket?.State != WebSocketState.Open)
             {
                 _logger.LogDebug(LogPrefix + "Client is not connected to server, cannot send binary, length: {length}", Name, length);
                 return false;

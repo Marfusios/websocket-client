@@ -20,7 +20,6 @@ namespace Websocket.Client
     public partial class WebsocketClient : IWebsocketClient
     {
         private readonly ILogger<WebsocketClient> _logger;
-        private readonly WebsocketAsyncLock _locker = new WebsocketAsyncLock();
         private readonly Func<Uri, CancellationToken, Task<WebSocket>> _connectionFactory;
         private readonly RecyclableMemoryStreamManager? _memoryStreamManager;
         private const string LogPrefix = "[WEBSOCKET {name}] ";
@@ -30,19 +29,34 @@ namespace Websocket.Client
             _memoryStreamManager ?? _globalMemoryStreamManager.Value;
 
         private Uri _url;
-        private Timer? _lastChanceTimer;
-        private DateTime _lastReceivedMsg = DateTime.UtcNow;
+        private readonly object _stateGate = new object();
+        private volatile Connection? _connection;
+        private volatile WebSocket? _client;
+        private volatile bool _disposing;
+        private volatile bool _isReconnectionEnabled = true;
+        // One reference belongs to Dispose, plus one per notification in progress.
+        private int _publishing = 1;
+        private int _completed;
+        private DisconnectionInfo? _exit;
 
-        private Timer? _errorReconnectTimer;
+        // A callback or continuation can act only on the attempt that created it.
+        private sealed class Connection
+        {
+            public Connection(WebsocketAsyncLock session)
+            {
+                Session = session;
+                Token = Lifetime.Token;
+            }
 
-        private bool _disposing;
-        private bool _reconnecting;
-        private bool _stopping;
-        private bool _isReconnectionEnabled = true;
-        private WebSocket? _client;
-        private CancellationTokenSource? _cancellation;
-        private CancellationTokenSource? _cancellationConnection;
-        private CancellationTokenSource? _cancellationTotal;
+            public readonly WebsocketAsyncLock Session;
+            public readonly WebsocketAsyncLock SendLock = new WebsocketAsyncLock();
+            public readonly CancellationTokenSource Lifetime = new CancellationTokenSource();
+            public readonly CancellationToken Token;
+            public volatile WebSocket? Socket;
+            public volatile bool Closing;
+            public Timer? Timer;
+            public long LastReceived;
+        }
 
         private readonly Subject<ResponseMessage> _messageReceivedSubject = new Subject<ResponseMessage>();
         private readonly Subject<ReconnectionInfo> _reconnectionSubject = new Subject<ReconnectionInfo>();
@@ -87,20 +101,17 @@ namespace Websocket.Client
 
             _logger = logger ?? NullLogger<WebsocketClient>.Instance;
             _url = url;
-            _connectionFactory = connectionFactory ?? (async (uri, token) =>
-            {
-                //var client = new ClientWebSocket
-                //{
-                //    Options = { KeepAliveInterval = new TimeSpan(0, 0, 5, 0) }
-                //};
-                var client = new ClientWebSocket();
-                await client.ConnectAsync(uri, token).ConfigureAwait(false);
-                return client;
-            });
+            _connectionFactory = connectionFactory ?? ((uri, token) => Connect(new ClientWebSocket(), uri, token));
             _memoryStreamManager = memoryStreamManager;
             _messageReceived = _messageReceivedSubject.AsObservable();
             _reconnectionHappened = _reconnectionSubject.AsObservable();
-            _disconnectionHappened = _disconnectedSubject.AsObservable();
+            // Isolate each observer. A throwing subscriber must not suppress a
+            // later subscriber's CancelReconnection or interrupt recovery.
+            _disconnectionHappened = Observable.Create<DisconnectionInfo>(observer =>
+                _disconnectedSubject.Subscribe(
+                    info => NotifySafely(() => observer.OnNext(info)),
+                    observer.OnError,
+                    () => NotifySafely(observer.OnCompleted)));
         }
 
         /// <summary>
@@ -166,18 +177,11 @@ namespace Websocket.Client
             get => _isReconnectionEnabled;
             set
             {
-                _isReconnectionEnabled = value;
-
-                if (IsStarted)
+                lock (_stateGate)
                 {
-                    if (_isReconnectionEnabled)
-                    {
-                        ActivateLastChance();
-                    }
-                    else
-                    {
-                        DeactivateLastChance();
-                    }
+                    _isReconnectionEnabled = value;
+                    if (_connection is { Closing: false, Socket: not null } connection)
+                        SetWatchdog(connection);
                 }
             }
         }
@@ -191,12 +195,12 @@ namespace Websocket.Client
         /// <summary>
         /// Returns true if Start() method was called at least once. False if not started or disposed
         /// </summary>
-        public bool IsStarted { get; private set; }
+        public bool IsStarted => _connection != null;
 
         /// <summary>
         /// Returns true if client is running and connected to the server
         /// </summary>
-        public bool IsRunning { get; private set; }
+        public bool IsRunning => _connection is { Closing: false, Socket.State: WebSocketState.Open };
 
         /// <summary>
         /// Enable or disable text message conversion from binary to string (via 'MessageEncoding' property).
@@ -205,7 +209,7 @@ namespace Websocket.Client
         public bool IsTextMessageConversionEnabled { get; set; } = true;
 
         /// <inheritdoc />
-        public bool IsInsideLock => _locker.IsLocked;
+        public bool IsInsideLock => _connection?.SendLock.IsLocked == true;
 
         /// <summary>
         /// Enable or disable automatic <see cref="MemoryStream.Dispose(bool)"/> of the <see cref="MemoryStream"/> 
@@ -227,40 +231,73 @@ namespace Websocket.Client
         /// </summary>
         public void Dispose()
         {
-            if (_disposing)
-                return;
-
-            _disposing = true;
-            _logger.LogDebug(LogPrefix + "Disposing..", Name);
-            try
+            Connection? connection;
+            lock (_stateGate)
             {
+                if (_disposing)
+                    return;
+
+                _disposing = true;
+                connection = _connection;
+                if (IsRunning)
+                    _exit = DisconnectionInfo.Create(DisconnectionType.Exit, connection!.Socket, null);
+                DetachConnection();
                 _messagesTextToSendQueue.Writer.TryComplete();
                 _messagesBinaryToSendQueue.Writer.TryComplete();
-                _lastChanceTimer?.Dispose();
-                _errorReconnectTimer?.Dispose();
-                _cancellation?.Cancel();
-                _cancellationConnection?.Cancel();
-                _cancellationTotal?.Cancel();
-                _client?.Abort();
-                _client?.Dispose();
-                _cancellation?.Dispose();
-                _cancellationConnection?.Dispose();
-                _cancellationTotal?.Dispose();
-                _messageReceivedSubject.OnCompleted();
-                _reconnectionSubject.OnCompleted();
+            }
+
+            try
+            {
+                if (connection != null)
+                    Retire(connection);
+                else
+                    _client?.Dispose();
+            }
+            finally
+            {
+                EndNotification();
+            }
+        }
+
+        // Dispose can be called from inside a subscriber. Never wait for that callback
+        // or complete a stream underneath its active OnNext.
+        private void Publish<T>(Subject<T> subject, T value)
+        {
+            Interlocked.Increment(ref _publishing);
+            try
+            {
+                if (!_disposing)
+                    subject.OnNext(value);
+            }
+            finally
+            {
+                EndNotification();
+            }
+        }
+
+        // A subscriber failure must not strand a pending reconnect, skip a close
+        // handshake or prevent the remaining streams from completing.
+        private void NotifySafely(Action notify)
+        {
+            try
+            {
+                notify();
             }
             catch (Exception e)
             {
-                _logger.LogError(e, LogPrefix + "Failed to dispose client, error: {error}", Name, e.Message);
+                _logger.LogError(e, LogPrefix + "Lifecycle observer failed", Name);
             }
+        }
 
-            if (IsRunning)
-            {
-                _disconnectedSubject.OnNext(DisconnectionInfo.Create(DisconnectionType.Exit, _client, null));
-            }
+        private void EndNotification()
+        {
+            if (Interlocked.Decrement(ref _publishing) != 0 || Interlocked.Exchange(ref _completed, 1) != 0)
+                return;
 
-            IsRunning = false;
-            IsStarted = false;
+            NotifySafely(_messageReceivedSubject.OnCompleted);
+            NotifySafely(_reconnectionSubject.OnCompleted);
+            if (_exit != null)
+                _disconnectedSubject.OnNext(_exit);
             _disconnectedSubject.OnCompleted();
         }
 
@@ -289,17 +326,9 @@ namespace Websocket.Client
         /// Method doesn't throw exception, only logs it and mark client as closed. 
         /// </summary>
         /// <returns>Returns true if close was initiated successfully</returns>
-        public async Task<bool> Stop(WebSocketCloseStatus status, string statusDescription)
+        public Task<bool> Stop(WebSocketCloseStatus status, string statusDescription)
         {
-            var result = await StopInternal(
-                _client,
-                status,
-                statusDescription,
-                null,
-                false,
-                false).ConfigureAwait(false);
-            _disconnectedSubject.OnNext(DisconnectionInfo.Create(DisconnectionType.ByUser, _client, null));
-            return result;
+            return StopInternal(status, statusDescription, false);
         }
 
         /// <summary>
@@ -307,17 +336,9 @@ namespace Websocket.Client
         /// Method could throw exceptions, but client is marked as closed anyway.
         /// </summary>
         /// <returns>Returns true if close was initiated successfully</returns>
-        public async Task<bool> StopOrFail(WebSocketCloseStatus status, string statusDescription)
+        public Task<bool> StopOrFail(WebSocketCloseStatus status, string statusDescription)
         {
-            var result = await StopInternal(
-                _client,
-                status,
-                statusDescription,
-                null,
-                true,
-                false).ConfigureAwait(false);
-            _disconnectedSubject.OnNext(DisconnectionInfo.Create(DisconnectionType.ByUser, _client, null));
-            return result;
+            return StopInternal(status, statusDescription, true);
         }
 
         private static Func<Uri, CancellationToken, Task<WebSocket>>? GetClientFactory(Func<ClientWebSocket>? clientFactory)
@@ -325,168 +346,222 @@ namespace Websocket.Client
             if (clientFactory == null)
                 return null;
 
-            return (async (uri, token) =>
+            return (uri, token) => Connect(clientFactory(), uri, token);
+        }
+
+        private static async Task<WebSocket> Connect(ClientWebSocket client, Uri uri, CancellationToken token)
+        {
+            try
             {
-                var client = clientFactory();
                 await client.ConnectAsync(uri, token).ConfigureAwait(false);
                 return client;
-            });
+            }
+            catch
+            {
+                client.Dispose();
+                throw;
+            }
         }
 
         private async Task StartInternal(bool failFast)
         {
-            if (_disposing)
+            Connection connection;
+            lock (_stateGate)
             {
-                throw new WebsocketException($"Client {Name} is already disposed, starting not possible");
+                if (_disposing)
+                    throw new WebsocketException($"Client {Name} is already disposed, starting not possible");
+                if (_connection != null)
+                    return;
+
+                _connection = connection = new Connection(new WebsocketAsyncLock());
             }
-
-            if (IsStarted)
-            {
-                _logger.LogDebug(LogPrefix + "Client already started, ignoring..", Name);
-                return;
-            }
-
-            IsStarted = true;
-
-            _logger.LogDebug(LogPrefix + "Starting..", Name);
-            _cancellation = new CancellationTokenSource();
-            _cancellationTotal = new CancellationTokenSource();
-
-            await StartClient(_url, _cancellation.Token, ReconnectionType.Initial, failFast).ConfigureAwait(false);
-
-            StartBackgroundThreadForSendingText();
-            StartBackgroundThreadForSendingBinary();
+            await StartClient(connection, ReconnectionType.Initial, failFast).ConfigureAwait(false);
         }
 
-        private async Task<bool> StopInternal(WebSocket? client, WebSocketCloseStatus status, string statusDescription,
-            CancellationToken? cancellation, bool failFast, bool byServer)
+        // Called with _stateGate held. A late factory, reader or timer can no longer
+        // change state once its connection is detached.
+        private void DetachConnection(Connection? replacement = null)
         {
-            if (_disposing)
+            if (_connection != null)
+                BeginClose(_connection);
+            _connection = replacement;
+        }
+
+        private void BeginClose(Connection connection)
+        {
+            lock (_stateGate)
             {
-                throw new WebsocketException($"Client {Name} is already disposed, stopping not possible");
+                if (_connection != connection || connection.Closing)
+                    return;
+                connection.Closing = true;
+                connection.Timer?.Dispose();
             }
+        }
 
-            DeactivateLastChance();
-
-            if (client == null)
-            {
-                IsStarted = false;
-                IsRunning = false;
-                return false;
-            }
-
-            if (!IsRunning)
-            {
-                _logger.LogInformation(LogPrefix + "Client is already stopped", Name);
-                IsStarted = false;
-                return false;
-            }
-
-            var result = false;
+        private void Retire(Connection connection, bool abort = true)
+        {
             try
             {
-                var cancellationToken = cancellation ?? CancellationToken.None;
-                _stopping = true;
-                if (byServer)
-                    await client.CloseOutputAsync(status, statusDescription, cancellationToken);
-                else
-                    await client.CloseAsync(status, statusDescription, cancellationToken);
-                result = true;
+                connection.Lifetime.Cancel();
             }
             catch (Exception e)
             {
-                _logger.LogError(e, LogPrefix + "Error while stopping client, message: '{error}'", Name, e.Message);
-
-                if (failFast)
-                {
-                    // fail fast, propagate exception
-                    throw new WebsocketException($"Failed to stop Websocket client {Name}, error: '{e.Message}'", e);
-                }
+                _logger.LogError(e, LogPrefix + "Error canceling socket operations", Name);
             }
             finally
             {
-                IsRunning = false;
-                _stopping = false;
-
-                if (!byServer || !IsReconnectionEnabled)
-                {
-                    // stopped manually or no reconnection, mark client as non-started
-                    IsStarted = false;
-                }
+                connection.Lifetime.Dispose();
             }
-
-            return result;
-        }
-
-        private async Task StartClient(Uri uri, CancellationToken token, ReconnectionType type, bool failFast)
-        {
-            DeactivateLastChance();
 
             try
             {
-                _cancellationConnection = CancellationTokenSource.CreateLinkedTokenSource(token);
-                _cancellationConnection.CancelAfter(ConnectTimeout);
-                _client = await _connectionFactory(uri, _cancellationConnection.Token).ConfigureAwait(false);
-                _ = Listen(_client, token);
-                IsRunning = true;
-                IsStarted = true;
-                _reconnectionSubject.OnNext(ReconnectionInfo.Create(type));
-                _lastReceivedMsg = DateTime.UtcNow;
-                ActivateLastChance();
+                if (abort)
+                    connection.Socket?.Abort();
             }
             catch (Exception e)
             {
-                IsRunning = _client?.State == WebSocketState.Open;
-                var info = DisconnectionInfo.Create(DisconnectionType.Error, _client, e);
-                _disconnectedSubject.OnNext(info);
-
-                if (info.CancelReconnection)
+                _logger.LogError(e, LogPrefix + "Error aborting socket", Name);
+            }
+            finally
+            {
+                try
                 {
-                    // reconnection canceled by user, do nothing
-                    _logger.LogError(e, LogPrefix + "Exception while connecting. " +
-                                       "Reconnecting canceled by user, exiting. Error: '{error}'", Name, e.Message);
-                    return;
+                    connection.Socket?.Dispose();
                 }
-
-                if (failFast)
+                catch (Exception e)
                 {
-                    // fail fast, propagate exception
-                    // do not reconnect
-                    throw new WebsocketException($"Failed to start Websocket client {Name}, error: '{e.Message}'", e);
+                    _logger.LogError(e, LogPrefix + "Error disposing socket", Name);
                 }
-
-                if (ErrorReconnectTimeout == null)
-                {
-                    _logger.LogError(e, LogPrefix + "Exception while connecting. " +
-                                       "Reconnecting disabled, exiting. Error: '{error}'", Name, e.Message);
-                    return;
-                }
-
-                var timeout = ErrorReconnectTimeout.Value;
-                _logger.LogError(e, LogPrefix + "Exception while connecting. " +
-                                   "Waiting {timeout} sec before next reconnection try. Error: '{error}'", Name, timeout.TotalSeconds, e.Message);
-                _errorReconnectTimer?.Dispose();
-                _errorReconnectTimer = new Timer(ReconnectOnError, e, timeout, Timeout.InfiniteTimeSpan);
             }
         }
 
-        private void ReconnectOnError(object? state)
+        private async Task<bool> StopInternal(WebSocketCloseStatus status, string description, bool failFast)
         {
-            if (_client != null && ShouldIgnoreReconnection(_client))
+            Connection? connection;
+            lock (_stateGate)
+            {
+                if (_disposing)
+                    throw new WebsocketException($"Client {Name} is already disposed, stopping not possible");
+
+                connection = _connection;
+                DetachConnection();
+            }
+
+            var socket = connection?.Socket;
+            var closed = false;
+            try
+            {
+                if (socket?.State == WebSocketState.Open)
+                {
+                    // A close handshake can wait behind a stalled write. Bound both
+                    // operations with the same lifetime so Stop can always retire it.
+                    connection!.Lifetime.CancelAfter(TimeSpan.FromSeconds(5));
+                    await socket.CloseAsync(status, description, connection.Token).ConfigureAwait(false);
+                    closed = true;
+                }
+            }
+            catch (Exception e)
+            {
+                _logger.LogError(e, LogPrefix + "Error while stopping client", Name);
+                if (failFast)
+                    throw new WebsocketException($"Failed to stop Websocket client {Name}, error: '{e.Message}'", e);
+            }
+            finally
+            {
+                if (connection != null)
+                    Retire(connection, abort: !closed);
+            }
+
+            Publish(_disconnectedSubject, DisconnectionInfo.Create(DisconnectionType.ByUser, socket, null));
+            return closed;
+        }
+
+        private async Task StartClient(Connection connection, ReconnectionType type, bool failFast)
+        {
+            lock (_stateGate)
+            {
+                if (_connection != connection)
+                    return;
+            }
+
+            WebSocket socket;
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(connection.Token);
+                timeout.CancelAfter(ConnectTimeout);
+                timeout.Token.ThrowIfCancellationRequested();
+                socket = await _connectionFactory(_url, timeout.Token).ConfigureAwait(false);
+            }
+            catch (Exception e)
+            {
+                if (_connection != connection)
+                    return;
+
+                var info = DisconnectionInfo.Create(DisconnectionType.Error, null, e);
+                Publish(_disconnectedSubject, info);
+                if (info.CancelReconnection || _connection != connection)
+                    return;
+                if (failFast)
+                    throw new WebsocketException($"Failed to start Websocket client {Name}, error: '{e.Message}'", e);
+
+                _logger.LogError(e, LogPrefix + "Exception while connecting", Name);
+                lock (_stateGate)
+                {
+                    if (_connection == connection && ErrorReconnectTimeout is TimeSpan delay)
+                        connection.Timer = new Timer(RetryConnection, connection, delay, Timeout.InfiniteTimeSpan);
+                }
                 return;
+            }
 
-            _ = Reconnect(ReconnectionType.Error, false, state as Exception).ConfigureAwait(false);
+            lock (_stateGate)
+            {
+                if (_connection == connection)
+                {
+                    _client = socket;
+                    connection.LastReceived = DateTime.UtcNow.Ticks;
+                    connection.Socket = socket;
+                    SetWatchdog(connection);
+                    if (!_sendersStarted)
+                    {
+                        _sendersStarted = true;
+                        StartBackgroundThreadForSendingText();
+                        StartBackgroundThreadForSendingBinary();
+                    }
+                }
+            }
+
+            if (connection.Socket == null)
+            {
+                socket.Dispose();
+                return;
+            }
+
+            if (_connection != connection)
+                return;
+            _ = Listen(connection);
+            if (_connection != connection || connection.Closing)
+                return;
+            try
+            {
+                Publish(_reconnectionSubject, ReconnectionInfo.Create(type));
+            }
+            catch (Exception e)
+            {
+                // A failed observer does not invalidate a healthy socket.
+                _logger.LogError(e, LogPrefix + "Reconnection handler failed", Name);
+                var info = DisconnectionInfo.Create(DisconnectionType.Error, socket, e);
+                Publish(_disconnectedSubject, info);
+                if (failFast && !info.CancelReconnection)
+                    throw new WebsocketException($"Reconnection handler failed for client {Name}", e);
+            }
         }
 
-        private bool IsClientConnected()
+        private async Task Listen(Connection connection)
         {
-            return _client?.State == WebSocketState.Open;
-        }
-
-        private async Task Listen(WebSocket client, CancellationToken token)
-        {
-            Exception? causedException = null;
-            var disconnectionAlreadyReported = false;
+            var client = connection.Socket!;
+            var token = connection.Token;
+            Exception? error = null;
+            DisconnectionInfo? serverClose = null;
             try
             {
                 const int chunkSize = 1024 * 4;
@@ -513,6 +588,8 @@ namespace Websocket.Client
                             result = await client.ReceiveAsync(buffer, token).ConfigureAwait(false);
 #endif
 
+                            if (_connection != connection)
+                                return;
                             receiveBuffer.Advance(result.Count);
 
                             if (result.EndOfMessage)
@@ -533,37 +610,16 @@ namespace Websocket.Client
                         }
                         else if (result.MessageType == WebSocketMessageType.Close)
                         {
-                            _logger.LogDebug(LogPrefix + "Received close message", Name);
-
-                            if (!IsStarted || _stopping)
-                            {
+                            BeginClose(connection);
+                            serverClose = DisconnectionInfo.Create(DisconnectionType.ByServer, client, null);
+                            Publish(_disconnectedSubject, serverClose);
+                            if (_connection != connection)
                                 return;
-                            }
 
-                            var info = DisconnectionInfo.Create(DisconnectionType.ByServer, client, null);
-                            disconnectionAlreadyReported = true;
-                            _disconnectedSubject.OnNext(info);
-
-                            if (info.CancelClosing)
-                            {
-                                // closing canceled, reconnect if enabled
-                                if (IsReconnectionEnabled)
-                                {
-                                    throw new OperationCanceledException($"Websocket connection was closed by server (client: {Name})");
-                                }
-
-                                continue;
-                            }
-
-                            await StopInternal(client, WebSocketCloseStatus.NormalClosure, "Closing", token, false, true);
-
-                            // reconnect if enabled
-                            if (IsReconnectionEnabled && !ShouldIgnoreReconnection(client))
-                            {
-                                _ = ReconnectSynchronized(ReconnectionType.ByServer, false, null, disconnectionAlreadyReported);
-                            }
-
-                            return;
+                            if (!serverClose.CancelClosing)
+                                await client.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Closing", token)
+                                    .ConfigureAwait(false);
+                            break;
                         }
                         else
                         {
@@ -583,64 +639,41 @@ namespace Websocket.Client
                             _logger.LogTrace(LogPrefix + "Received:  {message}", Name, message);
                         }
 
-                        _lastReceivedMsg = DateTime.UtcNow;
-                        _messageReceivedSubject.OnNext(message);
+                        Interlocked.Exchange(ref connection.LastReceived, DateTime.UtcNow.Ticks);
+                        Publish(_messageReceivedSubject, message);
                     }
                     finally
                     {
                         receiveBuffer.Clear(maxRetainedReceiveBufferSize);
                     }
 
-                } while (client.State == WebSocketState.Open && !token.IsCancellationRequested);
-            }
-            catch (TaskCanceledException e)
-            {
-                // task was canceled, ignore
-                causedException = e;
-            }
-            catch (OperationCanceledException e)
-            {
-                // operation was canceled, ignore
-                causedException = e;
-            }
-            catch (ObjectDisposedException e)
-            {
-                // client was disposed, ignore
-                causedException = e;
+                } while (_connection == connection && client.State == WebSocketState.Open);
             }
             catch (Exception e)
             {
-                _logger.LogError(e, LogPrefix + "Error while listening to websocket stream, error: '{error}'", Name, e.Message);
-                causedException = e;
+                if (_connection != connection)
+                    return;
+                _logger.LogError(e, LogPrefix + "Error while listening to websocket stream", Name);
+                error = e;
             }
 
-            if (ShouldIgnoreReconnection(client) || !IsStarted)
-            {
-                // reconnection already in progress or client stopped/disposed, do nothing
+            if (_connection != connection)
                 return;
-            }
 
-            if (LostReconnectTimeout.HasValue)
+            BeginClose(connection);
+            var type = serverClose != null && !serverClose.CancelClosing
+                ? ReconnectionType.ByServer
+                : ReconnectionType.Lost;
+            if (type == ReconnectionType.Lost && LostReconnectTimeout is TimeSpan delay && delay != TimeSpan.Zero)
             {
-                var timeout = LostReconnectTimeout.Value;
-                _logger.LogWarning(LogPrefix + "Listening websocket stream is lost. " +
-                               "Waiting {timeout} sec before next reconnection try.", Name, timeout.TotalSeconds);
-                await Task.Delay(timeout, token).ConfigureAwait(false);
+                try
+                {
+                    await Task.Delay(delay, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) { return; }
             }
 
-            // listening thread is lost, we have to reconnect
-            _ = ReconnectSynchronized(ReconnectionType.Lost, false, causedException, disconnectionAlreadyReported);
-        }
-
-        private bool ShouldIgnoreReconnection(WebSocket client)
-        {
-            // reconnection already in progress or client stopped/ disposed,
-            var inProgress = _disposing || _reconnecting || _stopping;
-
-            // already reconnected
-            var differentClient = client != _client;
-
-            return inProgress || differentClient;
+            await ReconnectSynchronized(connection, type, false, error, serverClose).ConfigureAwait(false);
         }
 
         private Encoding GetEncoding()

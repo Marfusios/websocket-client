@@ -29,115 +29,91 @@ namespace Websocket.Client
             return ReconnectInternal(true);
         }
 
-        private async Task ReconnectInternal(bool failFast)
+        private Task ReconnectInternal(bool failFast)
         {
-            if (!IsStarted)
-            {
-                _logger.LogDebug(LogPrefix + "Client not started, ignoring reconnection..", Name);
-                return;
-            }
-
-            try
-            {
-                await ReconnectSynchronized(ReconnectionType.ByUser, failFast, null).ConfigureAwait(false);
-            }
-            finally
-            {
-                _reconnecting = false;
-            }
+            var connection = _connection;
+            return connection == null ? Task.CompletedTask :
+                ReconnectSynchronized(connection, ReconnectionType.ByUser, failFast);
         }
 
-        private async Task ReconnectSynchronized(ReconnectionType type, bool failFast, Exception? causedException,
-            bool disconnectionAlreadyReported = false)
+        private async Task ReconnectSynchronized(Connection source, ReconnectionType type, bool failFast,
+            Exception? error = null, DisconnectionInfo? serverClose = null)
         {
-            using (await _locker.LockAsync().ConfigureAwait(false))
+            // A send may be waiting for its own token to be canceled. Recovery must
+            // never wait for the send lock before canceling and aborting that socket.
+            using (await source.Session.LockAsync().ConfigureAwait(false))
             {
-                await Reconnect(type, failFast, causedException, disconnectionAlreadyReported).ConfigureAwait(false);
-            }
-        }
-
-        private async Task Reconnect(ReconnectionType type, bool failFast, Exception? causedException,
-            bool disconnectionAlreadyReported = false)
-        {
-            IsRunning = false;
-            if (_disposing || !IsStarted)
-            {
-                // client already disposed or stopped manually
-                return;
-            }
-
-            _reconnecting = true;
-
-            var disType = TranslateTypeToDisconnection(type);
-            var disInfo = DisconnectionInfo.Create(disType, _client, causedException);
-            // ReceiveAsync can reject a close frame after the socket has already entered a closed state.
-            if (type != ReconnectionType.Error && !disconnectionAlreadyReported &&
-                (causedException != null ||
-                 (_client?.State != WebSocketState.CloseReceived && _client?.State != WebSocketState.Closed)))
-            {
-                _disconnectedSubject.OnNext(disInfo);
-                if (disInfo.CancelReconnection)
+                Connection previous;
+                Connection next;
+                lock (_stateGate)
                 {
-                    // reconnection canceled by user, do nothing
-                    _logger.LogInformation(LogPrefix + "Reconnecting canceled by user, exiting.", Name);
+                    var current = _connection;
+                    if (current == null || current.Session != source.Session)
+                        return;
+                    if (type != ReconnectionType.ByUser && current != source)
+                        return;
+                    if (type == ReconnectionType.NoMessageReceived && !IsIdle(current))
+                        return;
+
+                    previous = current;
+                    next = new Connection(previous.Session);
+                    DetachConnection(next);
                 }
-            }
 
-            _cancellation?.Cancel();
-            try
-            {
-                _client?.Abort();
-            }
-            catch (Exception e)
-            {
-                _logger.LogError(e, LogPrefix + "Exception while aborting client. Error: '{error}'", Name, e.Message);
-            }
-            _client?.Dispose();
+                var info = serverClose ?? DisconnectionInfo.Create(TranslateTypeToDisconnection(type), previous.Socket, error);
+                try
+                {
+                    if (type != ReconnectionType.Error && serverClose == null)
+                        Publish(_disconnectedSubject, info);
+                }
+                finally
+                {
+                    Retire(previous);
+                }
 
-            if (type != ReconnectionType.Error && (!IsReconnectionEnabled || disInfo.CancelReconnection))
-            {
-                // reconnection disabled, do nothing
-                IsStarted = false;
-                _reconnecting = false;
-                return;
-            }
+                if (_connection != next)
+                    return;
 
-            _logger.LogDebug(LogPrefix + "Reconnecting...", Name);
-            _cancellation = new CancellationTokenSource();
-            await StartClient(_url, _cancellation.Token, type, failFast).ConfigureAwait(false);
-            _reconnecting = false;
+                if (type != ReconnectionType.Error && (!IsReconnectionEnabled || info.CancelReconnection))
+                {
+                    lock (_stateGate)
+                    {
+                        if (_connection != next)
+                            return;
+                        DetachConnection();
+                    }
+                    Retire(next);
+                    return;
+                }
+
+                await StartClient(next, type, failFast).ConfigureAwait(false);
+            }
         }
 
-        private void ActivateLastChance()
+        private void RetryConnection(object? state)
         {
-            var timerMs = 1000 * 1;
-            _lastChanceTimer = new Timer(LastChance, null, timerMs, timerMs);
+            _ = ReconnectSynchronized((Connection)state!, ReconnectionType.Error, false);
         }
 
-        private void DeactivateLastChance()
+        private void SetWatchdog(Connection connection)
         {
-            _lastChanceTimer?.Dispose();
-            _lastChanceTimer = null;
+            connection.Timer?.Dispose();
+            connection.Timer = IsReconnectionEnabled
+                ? new Timer(LastChance, connection, 1000, 1000)
+                : null;
+        }
+
+        private bool IsIdle(Connection connection)
+        {
+            return !connection.Closing && IsReconnectionEnabled && ReconnectTimeout is TimeSpan timeout &&
+                   DateTime.UtcNow.Ticks - Interlocked.Read(ref connection.LastReceived) > timeout.Ticks;
         }
 
         private void LastChance(object? state)
         {
-            if (!IsReconnectionEnabled || ReconnectTimeout == null)
-            {
-                // reconnection disabled, do nothing
-                DeactivateLastChance();
-                return;
-            }
-
-            var timeoutMs = Math.Abs(ReconnectTimeout.Value.TotalMilliseconds);
-            var diffMs = Math.Abs(DateTime.UtcNow.Subtract(_lastReceivedMsg).TotalMilliseconds);
-            if (diffMs > timeoutMs)
-            {
-                _logger.LogDebug(LogPrefix + "Last message received more than {timeoutMs} ms ago. Hard restart..", Name, timeoutMs);
-
-                DeactivateLastChance();
-                _ = ReconnectSynchronized(ReconnectionType.NoMessageReceived, false, null);
-            }
+            var connection = (Connection)state!;
+            if (_connection == connection && IsIdle(connection))
+                _ = ReconnectSynchronized(connection, ReconnectionType.NoMessageReceived, false);
         }
     }
 }

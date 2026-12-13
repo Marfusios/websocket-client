@@ -33,7 +33,7 @@ Websocket.Client is designed for long-running websocket consumers where per-mess
 * public observable wrappers are cached to avoid per-access wrapper allocations
 * disabled trace logging is guarded to avoid hot-path log argument allocations
 * queued text send requests use an internal value-type envelope to avoid a per-message wrapper allocation
-* multi-segment binary sends complete on the final real segment without an extra empty websocket frame
+* multi-segment sends up to 8 KiB use one pooled frame. Larger sequences stream one frame per segment and finish on the last segment
 
 Representative BenchmarkDotNet results show meaningful improvements on typical small and medium messages:
 

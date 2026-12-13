@@ -30,8 +30,6 @@ namespace Websocket.Client
                 Channel.CreateUnbounded<T>(new UnboundedChannelOptions { SingleReader = true });
         }
 
-        private static readonly byte[] _emptyArray = Array.Empty<byte>();
-
         /// <inheritdoc />
         public bool TextSenderRunning => _queues?.TextSender?.IsCompleted == false;
 
@@ -178,13 +176,8 @@ namespace Websocket.Client
 
         // Account for small and empty items too, so both item count and payload are bounded.
         private static long Cost(ReadOnlySequence<byte> message) => Math.Max(256, message.Length);
-        private static long Cost(RequestMessage message) => Math.Max(256, message.Type switch
-        {
-            RequestMessageType.Text => 2L * message.Text!.Length,
-            RequestMessageType.Binary => message.Binary!.Length,
-            RequestMessageType.BinarySegment => message.BinarySegment.Count,
-            _ => message.BinarySequence.Length
-        });
+        private static long Cost(RequestMessage message) =>
+            Math.Max(256, message.Text == null ? message.Bytes.Length : 2L * message.Text.Length);
 
         private bool Enqueue(RequestMessage message)
         {
@@ -311,26 +304,10 @@ namespace Websocket.Client
             }
         }
 
-        private async Task SendInternal(Connection connection, RequestMessage message)
-        {
-            switch (message.Type)
-            {
-                case RequestMessageType.Text:
-                    await SendTextMessage(connection, message.Text!).ConfigureAwait(false);
-                    break;
-                case RequestMessageType.Binary:
-                    await SendBinaryMessage(connection, message.Binary!).ConfigureAwait(false);
-                    break;
-                case RequestMessageType.BinarySegment:
-                    await SendBinarySegmentMessage(connection, message.BinarySegment).ConfigureAwait(false);
-                    break;
-                case RequestMessageType.BinarySequence:
-                    await SendBinarySequenceMessage(connection, message.BinarySequence).ConfigureAwait(false);
-                    break;
-                default:
-                    throw new ArgumentException($"Unknown message type: {message.Type}");
-            }
-        }
+        private Task SendInternal(Connection connection, RequestMessage message) =>
+            message.Text != null
+                ? SendTextMessage(connection, message.Text)
+                : SendInternal(connection, message.Bytes, WebSocketMessageType.Text);
 
         private async Task SendTextMessage(Connection connection, string text)
         {
@@ -349,30 +326,36 @@ namespace Websocket.Client
             }
         }
 
-        private async Task SendBinaryMessage(Connection connection, byte[] binary)
-        {
-            var payload = new ReadOnlyMemory<byte>(binary);
-            await SendInternal(connection, payload, WebSocketMessageType.Text).ConfigureAwait(false);
-        }
-
-        private async Task SendBinarySegmentMessage(Connection connection, ArraySegment<byte> segment)
-        {
-            await SendInternal(connection, segment, WebSocketMessageType.Text).ConfigureAwait(false);
-        }
-
-        private async Task SendBinarySequenceMessage(Connection connection, ReadOnlySequence<byte> sequence)
-        {
-            await SendInternal(connection, sequence, WebSocketMessageType.Text).ConfigureAwait(false);
-        }
-
-        private async Task SendInternal(Connection connection, ReadOnlySequence<byte> payload, WebSocketMessageType messageType)
+        private Task SendInternal(Connection connection, ReadOnlySequence<byte> payload, WebSocketMessageType messageType)
         {
             if (payload.IsSingleSegment)
-            {
-                await SendInternal(connection, payload.First, messageType).ConfigureAwait(false);
-                return;
-            }
+                return SendInternal(connection, payload.First, messageType);
 
+            // One copy is cheaper than an async socket write per small segment.
+            // Keep larger sequences streaming to avoid extra buffering and tail latency.
+            const int coalesceLimit = 8 * 1024;
+            return payload.Length <= coalesceLimit
+                ? SendCoalesced(connection, payload, messageType)
+                : SendSegments(connection, payload, messageType);
+        }
+
+        private async Task SendCoalesced(Connection connection, ReadOnlySequence<byte> payload, WebSocketMessageType messageType)
+        {
+            var length = (int)payload.Length;
+            var bytes = ArrayPool<byte>.Shared.Rent(length);
+            try
+            {
+                payload.CopyTo(bytes.AsSpan(0, length));
+                await SendInternal(connection, bytes.AsMemory(0, length), messageType).ConfigureAwait(false);
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(bytes);
+            }
+        }
+
+        private async Task SendSegments(Connection connection, ReadOnlySequence<byte> payload, WebSocketMessageType messageType)
+        {
             if (!CheckClientConnection(connection, payload.Length))
             {
                 return;
@@ -381,20 +364,8 @@ namespace Websocket.Client
             var client = connection.Socket!;
             var cancellationToken = connection.Token;
             var segments = payload.GetEnumerator();
-            if (!segments.MoveNext())
-            {
-#if NETSTANDARD2_0
-                await client
-                    .SendAsync(new ArraySegment<byte>(_emptyArray), messageType, true, cancellationToken)
-                    .ConfigureAwait(false);
-#else
-                await client
-                    .SendAsync(_emptyArray, messageType, true, cancellationToken)
-                    .ConfigureAwait(false);
-#endif
-                return;
-            }
-
+            // Only multi-segment payloads larger than the coalescing limit reach this path.
+            segments.MoveNext();
             var current = segments.Current;
             while (segments.MoveNext())
             {

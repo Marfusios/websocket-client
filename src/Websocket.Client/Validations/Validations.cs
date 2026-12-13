@@ -1,4 +1,6 @@
-﻿using System.Collections.Generic;
+﻿using System;
+using System.Buffers;
+using System.Collections.Generic;
 using System.Linq;
 using Websocket.Client.Exceptions;
 
@@ -30,6 +32,20 @@ namespace Websocket.Client.Validations
             {
                 throw new WebsocketBadInputException($"Input parameter '{name}' is null. Please correct it.");
             }
+        }
+
+        // Avoid object equality boxing the structs. A backed zero-length payload
+        // is a valid WebSocket message, whereas the default struct is invalid.
+        public static void ValidateInput(ArraySegment<byte> value, string name)
+        {
+            if (value.Array == null)
+                throw new WebsocketBadInputException($"Input parameter '{name}' is null. Please correct it.");
+        }
+
+        public static void ValidateInput(ReadOnlySequence<byte> value, string name)
+        {
+            if (value.Start.GetObject() == null)
+                throw new WebsocketBadInputException($"Input parameter '{name}' is null. Please correct it.");
         }
 
         /// <summary>

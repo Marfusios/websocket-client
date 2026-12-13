@@ -16,9 +16,9 @@ public class RequestMessageBenchmarks
     private Channel<BeforeRequestMessage> _beforeChannel = null!;
     private ChannelWriter<BeforeRequestMessage> _beforeWriter = null!;
     private ChannelReader<BeforeRequestMessage> _beforeReader = null!;
-    private Channel<CurrentRequestMessage> _currentChannel = null!;
-    private ChannelWriter<CurrentRequestMessage> _currentWriter = null!;
-    private ChannelReader<CurrentRequestMessage> _currentReader = null!;
+    private Channel<RequestMessage> _currentChannel = null!;
+    private ChannelWriter<RequestMessage> _currentWriter = null!;
+    private ChannelReader<RequestMessage> _currentReader = null!;
 
     [GlobalSetup]
     public void Setup()
@@ -26,13 +26,13 @@ public class RequestMessageBenchmarks
         var options = new UnboundedChannelOptions
         {
             SingleReader = true,
-            SingleWriter = true
+            SingleWriter = false
         };
 
         _beforeChannel = Channel.CreateUnbounded<BeforeRequestMessage>(options);
         _beforeWriter = _beforeChannel.Writer;
         _beforeReader = _beforeChannel.Reader;
-        _currentChannel = Channel.CreateUnbounded<CurrentRequestMessage>(options);
+        _currentChannel = Channel.CreateUnbounded<RequestMessage>(options);
         _currentWriter = _currentChannel.Writer;
         _currentReader = _currentChannel.Reader;
     }
@@ -49,7 +49,7 @@ public class RequestMessageBenchmarks
     [Benchmark]
     public int Current_StructRequestMessage()
     {
-        _currentWriter.TryWrite(CurrentRequestMessage.TextMessage(_text));
+        _currentWriter.TryWrite(RequestMessage.TextMessage(_text));
         _currentReader.TryRead(out var message);
 
         return message.Text!.Length;
@@ -67,34 +67,5 @@ public class RequestMessageBenchmarks
         }
 
         public string Text { get; }
-    }
-
-    private enum CurrentRequestMessageType
-    {
-        Text = 1
-    }
-
-    private readonly struct CurrentRequestMessage
-    {
-        private CurrentRequestMessage(CurrentRequestMessageType type, string? text = null)
-        {
-            Type = type;
-            Text = text;
-            BinarySegment = default;
-            BinarySequence = default;
-        }
-
-        public CurrentRequestMessageType Type { get; }
-
-        public string? Text { get; }
-
-        public ArraySegment<byte> BinarySegment { get; }
-
-        public ReadOnlySequence<byte> BinarySequence { get; }
-
-        public static CurrentRequestMessage TextMessage(string text)
-        {
-            return new CurrentRequestMessage(CurrentRequestMessageType.Text, text: text);
-        }
     }
 }

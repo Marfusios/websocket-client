@@ -18,7 +18,7 @@ Run the most relevant .NET 10 receive/send benchmarks:
 dotnet run --configuration Release --framework net10.0 --project benchmarks\Websocket.Client.Benchmarks -- --filter "*ReceiveBufferBenchmarks*"
 dotnet run --configuration Release --framework net10.0 --project benchmarks\Websocket.Client.Benchmarks -- --filter "*TextSendEncodingBenchmarks*"
 dotnet run --configuration Release --framework net10.0 --project benchmarks\Websocket.Client.Benchmarks -- --filter "*TraceLoggingBenchmarks*"
-dotnet run --configuration Release --framework net10.0 --project benchmarks\Websocket.Client.Benchmarks -- --filter "*RequestMessageBenchmarks*"
+dotnet run --configuration Release --framework net10.0 --project benchmarks\Websocket.Client.Benchmarks -- --filter "*RequestMessageBenchmarks*" "*QueuedSendBenchmarks*"
 dotnet run --configuration Release --framework net10.0 --project benchmarks\Websocket.Client.Benchmarks -- --filter "*SendSequenceFramingBenchmarks*"
 ```
 
@@ -30,6 +30,26 @@ dotnet run --configuration Release --framework net472 --project benchmarks\Webso
 
 Results are written to `BenchmarkDotNet.Artifacts\results`.
 
+## Local TLS echo benchmark
+
+Run the standalone .NET 10 benchmark from the repository root. It opens a loopback
+Kestrel server with a temporary certificate pinned only by its test client.
+
+```powershell
+dotnet run -c Release --file benchmarks/SequenceEcho.cs -- 1
+```
+
+The client sends JSON with `SendAsText(ReadOnlySequence<byte>)` in bursts of 32.
+The server checks every byte and the ordering before echoing each message. The
+subscriber parses the UTF-8 bytes and checks the ID. CSV output reports throughput
+and enqueue-to-parse latency after two warmup batches per case.
+
+To compare revisions, run the same file against both library builds. Use trial
+numbers 1 through 4, alternating which build runs first. Even trials reverse
+the case order. Report the median of 16 measured batches per case and build.
+One segment and messages over 8 KiB are controls. Keep the machine idle during
+the run and compare the results with your own transport and payload mix.
+
 ## What The Benchmarks Cover
 
 - `ReceiveBufferBenchmarks` compares the old per-message `RecyclableMemoryStream` receive path, PR #158's `ArrayBufferWriter<byte>` path, and the current pooled receive buffer. This benchmark is .NET 10-only because the comparison uses `ArrayBufferWriter<byte>`.
@@ -37,8 +57,9 @@ Results are written to `BenchmarkDotNet.Artifacts\results`.
 - `ResponseMessageBenchmarks` measures the `ResponseMessage.ToString()` stream-copy fix.
 - `ObservablePropertyBenchmarks` measures cached observable properties versus creating an `AsObservable()` wrapper on every access.
 - `TraceLoggingBenchmarks` measures disabled trace logging before and after explicit `IsEnabled(LogLevel.Trace)` guards.
-- `RequestMessageBenchmarks` measures the queued text-send request envelope before and after replacing an internal class wrapper with a value type.
-- `SendSequenceFramingBenchmarks` measures multi-segment `ReadOnlySequence<byte>` framing before and after removing the extra empty final websocket frame.
+- `RequestMessageBenchmarks` links the production request type and measures an immediate enqueue and dequeue.
+- `QueuedSendBenchmarks` measures public enqueue calls on a fresh client, including input checks, queue growth and disposal. Each invocation queues 50,000 shared payloads before start. The results are normalized per accepted message.
+- `SendSequenceFramingBenchmarks` compares the cost of iterating segments with the cost of copying them into one pooled frame. It uses a frame counter and excludes socket writes.
 - `ClientReceiveBenchmarks` measures the current public `WebsocketClient` receive path using an in-memory scripted `WebSocket`.
 
 Use the Ratio and Allocated columns for the quick answer. Values below 1.00 in Ratio are faster than the baseline, and lower Allocated values mean less GC pressure.
@@ -86,9 +107,9 @@ Use the Ratio and Allocated columns for the quick answer. Values below 1.00 in R
 
 ### Multi-Segment Send Framing
 
-`SendSequenceFramingBenchmarks` isolates the CPU cost of framing a multi-segment `ReadOnlySequence<byte>`. The loop cost is effectively neutral, but the current implementation sends `SegmentCount` websocket frames instead of `SegmentCount + 1` by completing the final real segment rather than sending an extra empty final frame.
+The client combines segments of one message into a single frame when the total length is at most 8 KiB. Larger messages keep streaming one frame per segment. The table below records the earlier streaming comparison. The pooled path pays for a copy to save socket writes. Use a transport benchmark to assess the trade-off.
 
-| Segments | Previous frame count | Current frame count | CPU benchmark result |
+| Segments | Previous frame count | Streaming frame count | CPU benchmark result |
 | ---: | ---: | ---: | --- |
 | 2 | 3 | 2 | 6.57 ns to 7.03 ns, 0 B allocated |
 | 4 | 5 | 4 | 10.60 ns to 10.56 ns, 0 B allocated |

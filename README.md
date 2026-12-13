@@ -133,8 +133,9 @@ immediate reconnect succeeds. An instant send stays on its original socket.
 Queued byte buffers are borrowed until the send finishes. Keep them unchanged.
 For reusable arrays, awaiting `SendInstant(byte[])` gives a completion boundary.
 
-When stopping, the client gives the close handshake and any pending write five
-seconds to finish before cancelling them. A custom socket must honor cancellation.
+When stopping or replying to a server close, the client gives the handshake and
+any pending write five seconds to finish before cancelling them. A custom socket
+must honor cancellation.
 
 The client accepts incoming messages up to 64 MiB across all fragments. A larger
 message triggers a `Lost` disconnection with an exception and follows the normal

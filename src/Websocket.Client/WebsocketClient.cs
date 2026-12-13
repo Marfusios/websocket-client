@@ -23,6 +23,7 @@ namespace Websocket.Client
         private readonly Func<Uri, CancellationToken, Task<WebSocket>> _connectionFactory;
         private readonly RecyclableMemoryStreamManager? _memoryStreamManager;
         private const string LogPrefix = "[WEBSOCKET {name}] ";
+        private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(5);
         private static readonly Lazy<RecyclableMemoryStreamManager> _globalMemoryStreamManager = new Lazy<RecyclableMemoryStreamManager>(() => new RecyclableMemoryStreamManager());
 
         private RecyclableMemoryStreamManager MemoryStreamManager =>
@@ -456,7 +457,7 @@ namespace Websocket.Client
                 {
                     // A close handshake can wait behind a stalled write. Bound both
                     // operations with the same lifetime so Stop can always retire it.
-                    connection!.Lifetime.CancelAfter(TimeSpan.FromSeconds(5));
+                    connection!.Lifetime.CancelAfter(CloseTimeout);
                     await socket.CloseAsync(status, description, connection.Token).ConfigureAwait(false);
                     closed = true;
                 }
@@ -626,8 +627,12 @@ namespace Websocket.Client
                                 return;
 
                             if (!serverClose.CancelClosing)
+                            {
+                                // A close reply can also queue behind a blocked write.
+                                connection.Lifetime.CancelAfter(CloseTimeout);
                                 await client.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Closing", token)
                                     .ConfigureAwait(false);
+                            }
                             break;
                         }
                         else

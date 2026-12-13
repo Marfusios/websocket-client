@@ -570,6 +570,27 @@ public sealed class LifecycleTests
     }
 
     [Fact]
+    public async Task ServerClose_CancelsBlockedWriteAndResumesQueuedSends()
+    {
+        using var first = new ScriptedSocket { BlockSends = true, BlockClose = true };
+        using var second = new ScriptedSocket();
+        var calls = 0;
+        using var client = Create((_, _) => Task.FromResult<WebSocket>(++calls == 1 ? first : second));
+        await client.StartOrFail();
+        var pending = client.SendInstant("stuck");
+        await first.Sending.Task.WaitAsync(Deadline);
+
+        first.ReceiveServerClose();
+        await first.Closing.Task.WaitAsync(Deadline);
+        Assert.True(client.Send("next"));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending.WaitAsync(TimeSpan.FromSeconds(8)));
+        await second.Sending.Task.WaitAsync(Deadline);
+        Assert.Equal(2, calls);
+        Assert.Equal((byte)'n', Assert.Single(second.FirstBytes));
+    }
+
+    [Fact]
     public async Task WaitingInstantSend_CannotSwitchToReplacementSocket()
     {
         using var first = new ScriptedSocket { HoldSend = true };

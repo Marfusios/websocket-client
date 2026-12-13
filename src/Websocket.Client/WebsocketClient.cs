@@ -514,7 +514,12 @@ namespace Websocket.Client
 
                 var info = DisconnectionInfo.Create(DisconnectionType.Error, null, e);
                 Publish(_disconnectedSubject, info);
-                if (info.CancelReconnection || _connection != connection)
+                if (info.CancelReconnection)
+                {
+                    CancelReconnect(connection);
+                    return;
+                }
+                if (_connection != connection)
                     return;
                 if (failFast)
                     throw new WebsocketException($"Failed to start Websocket client {Name}, error: '{e.Message}'", e);
@@ -528,6 +533,11 @@ namespace Websocket.Client
                 return;
             }
 
+            // Reconnect already holds this lock. Serialize the initial notification
+            // with later reconnects without locking a pending initial factory.
+            using var initial = type == ReconnectionType.Initial
+                ? await connection.Session.LockAsync().ConfigureAwait(false)
+                : null;
             lock (_stateGate)
             {
                 if (_connection == connection)

@@ -76,18 +76,23 @@ namespace Websocket.Client
 
                 if (type != ReconnectionType.Error && (!IsReconnectionEnabled || info.CancelReconnection))
                 {
-                    lock (_stateGate)
-                    {
-                        if (_connection != next)
-                            return;
-                        DetachConnection();
-                    }
-                    Retire(next);
+                    CancelReconnect(next);
                     return;
                 }
 
                 await StartClient(next, type, failFast).ConfigureAwait(false);
             }
+        }
+
+        private void CancelReconnect(Connection connection)
+        {
+            lock (_stateGate)
+            {
+                if (_connection != connection)
+                    return;
+                DetachConnection();
+            }
+            Retire(connection);
         }
 
         private void RetryConnection(object? state)

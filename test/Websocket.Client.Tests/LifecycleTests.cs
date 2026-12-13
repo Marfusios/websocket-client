@@ -326,10 +326,10 @@ public sealed class LifecycleTests
         DisconnectionInfo? lost = null;
         using var subscription = client.DisconnectionHappened.Subscribe(x => lost = x);
         await client.StartOrFail();
+        Assert.True(await BecomesTrueWithin(() => !client.IsStarted, Deadline));
         Assert.Equal(64 * 1024 * 1024 + 1, socket.BytesRead);
         Assert.Equal(DisconnectionType.Lost, lost?.Type);
         Assert.IsType<WebsocketException>(lost!.Exception);
-        Assert.False(client.IsStarted);
     }
 
     [Fact]
@@ -593,6 +593,46 @@ public sealed class LifecycleTests
     }
 
     [Fact]
+    public async Task Reconnect_FromInitialNotification_WaitsForAllInitialObservers()
+    {
+        using var client = Create((_, _) => Task.FromResult<WebSocket>(new ScriptedSocket()));
+        Task? reconnect = null;
+        var seen = new ConcurrentQueue<ReconnectionType>();
+        using var first = client.ReconnectionHappened.Subscribe(info =>
+        {
+            if (info.Type == ReconnectionType.Initial) reconnect = client.ReconnectOrFail();
+        });
+        using var second = client.ReconnectionHappened.Subscribe(info => seen.Enqueue(info.Type));
+
+        await client.StartOrFail();
+        await reconnect!.WaitAsync(Deadline);
+
+        Assert.Equal(new[] { ReconnectionType.Initial, ReconnectionType.ByUser }, seen);
+    }
+
+    [Fact]
+    public async Task InitialFactory_CanBeReplacedBeforeItReturns()
+    {
+        var pending = new TaskCompletionSource<WebSocket>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var obsolete = new ScriptedSocket();
+        var current = new ScriptedSocket();
+        var calls = 0;
+        using var client = Create((_, _) => ++calls == 1 ? pending.Task : Task.FromResult<WebSocket>(current));
+        var start = client.StartOrFail();
+        try
+        {
+            await client.ReconnectOrFail().WaitAsync(Deadline);
+        }
+        finally
+        {
+            pending.TrySetResult(obsolete);
+            await start.WaitAsync(Deadline);
+        }
+        Assert.Equal(1, obsolete.DisposeCount);
+        Assert.True(current.IsListening);
+    }
+
+    [Fact]
     public async Task ThrowingInitialObserver_AfterDispose_DoesNotReadRetiredSocket()
     {
         var socket = new ScriptedSocket { RejectDisposedReads = true };
@@ -605,6 +645,23 @@ public sealed class LifecycleTests
 
         await client.Start();
         Assert.Equal(1, socket.DisposeCount);
+    }
+
+    [Fact]
+    public async Task CancelFailedConnection_AllowsFreshStart()
+    {
+        var calls = 0;
+        using var client = Create((_, _) => ++calls == 1
+            ? Task.FromException<WebSocket>(new WebSocketException("offline"))
+            : Task.FromResult<WebSocket>(new ScriptedSocket()));
+        using var cancel = client.DisconnectionHappened.Subscribe(info => info.CancelReconnection = true);
+
+        await client.Start();
+        Assert.False(client.IsStarted);
+        Assert.False(client.Send("stale"));
+        await client.StartOrFail();
+        Assert.True(client.IsRunning);
+        Assert.Equal(2, calls);
     }
 
     [Fact]
@@ -740,7 +797,7 @@ public sealed class LifecycleTests
             throw new InvalidOperationException("after cancellation");
         });
         await client.StartOrFail();
-        Assert.False(client.IsStarted);
+        Assert.True(await BecomesTrueWithin(() => !client.IsStarted, Deadline));
         Assert.False(client.Send("offline"));
         Assert.Equal(1, calls);
     }
